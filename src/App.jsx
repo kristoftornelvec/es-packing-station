@@ -1,22 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { initializeApp } from 'firebase/app';
-import {
-  getAuth,
-  signInAnonymously,
-  signInWithCustomToken,
-  onAuthStateChanged,
-} from 'firebase/auth';
-import {
-  getFirestore,
-  collection,
-  doc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  onSnapshot,
-  getDocs,
-  writeBatch,
-} from 'firebase/firestore';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Package,
   ClipboardList,
@@ -25,7 +7,6 @@ import {
   ArrowRight,
   User,
   Search,
-  RefreshCw,
   Upload,
   AlertCircle,
   Clock,
@@ -40,151 +21,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 
-// ============================================================================
-// FIREBASE INITIALIZATION (MANDATORY PLATFORM CONFIG)
-// ============================================================================
-// Safe Firebase config loader for local Vite & Azure Static Web Apps
-const rawFirebaseConfig =
-  typeof __firebase_config !== "undefined"
-    ? __firebase_config
-    : import.meta.env.VITE_FIREBASE_CONFIG || null;
-
-const firebaseConfig =
-  typeof rawFirebaseConfig === "string"
-    ? JSON.parse(rawFirebaseConfig)
-    : rawFirebaseConfig;
-
-const appId =
-  typeof __app_id !== "undefined"
-    ? __app_id
-    : import.meta.env.VITE_APP_ID || "eldsbergachark-packing";
-
-const app = firebaseConfig ? initializeApp(firebaseConfig) : null;
-const auth = app ? getAuth(app) : null;
-const db = app ? getFirestore(app) : null;
-
-// Shared public collection path so all warehouse computers/tablets sync in real time
-const COLLECTION_NAME = 'eldsbergachark_packing_orders';
-
-// ============================================================================
-// REALISTIC SAMPLE ORDERS (MATCHING silver.packing_queue SCHEMA)
-// ============================================================================
-const SAMPLE_ORDERS = [
-  {
-    id: 'order_10482',
-    order_id: 10482,
-    order_number: '#10482',
-    order_created_utc: '2026-12-01T07:14:00Z',
-    paid_at_utc: '2026-12-01T07:14:22Z',
-    recipient_name: 'Anna Lindqvist',
-    shipping_address_1: 'Storgatan 14B',
-    shipping_postcode: '302 43',
-    shipping_city: 'Halmstad',
-    shipping_country: 'SE',
-    recipient_phone: '+46 70 412 88 91',
-    customer_note: 'Lägg gärna kylklampar extra tätt, ska ges bort som julgåva.',
-    status: 'to_pack',
-    claimedBy: '',
-    packedBy: '',
-    completedAt: null,
-    items: [
-      { id: '10482_1', sku: 'EC-PRINS-500', product_name: 'Eldsberga Prinskorv Hantverk 500g', quantity_to_pack: 3, done: false },
-      { id: '10482_2', sku: 'EC-JULSK-1500', product_name: 'Rimmat & Kokt Julskinka Gårdsgris ca 1.5kg', quantity_to_pack: 1, done: false },
-      { id: '10482_3', sku: 'EC-SENAP-250', product_name: 'Grovkornig Julsenap Eldsberga 250g', quantity_to_pack: 2, done: false },
-      { id: '10482_4', sku: 'EC-LEVER-300', product_name: 'Gräddleverpastej Original 300g', quantity_to_pack: 2, done: false },
-    ],
-  },
-  {
-    id: 'order_10483',
-    order_id: 10483,
-    order_number: '#10483',
-    order_created_utc: '2026-12-01T07:42:00Z',
-    paid_at_utc: '2026-12-01T07:42:15Z',
-    recipient_name: 'Johan Bergström',
-    shipping_address_1: 'Kungsportsavenyen 31',
-    shipping_postcode: '411 36',
-    shipping_city: 'Göteborg',
-    shipping_country: 'SE',
-    recipient_phone: '+46 73 991 20 14',
-    customer_note: '',
-    status: 'to_pack',
-    claimedBy: '',
-    packedBy: '',
-    completedAt: null,
-    items: [
-      { id: '10483_1', sku: 'EC-ISTER-400', product_name: 'Småländsk Isterband Lättrökt 400g', quantity_to_pack: 4, done: false },
-      { id: '10483_2', sku: 'EC-RÖKT-350', product_name: 'Alspånsrökt Sidfläsk Bit 350g', quantity_to_pack: 2, done: false },
-      { id: '10483_3', sku: 'EC-FALUK-800', product_name: 'Gammaldags Falukorv 80% Kött 800g', quantity_to_pack: 2, done: false },
-    ],
-  },
-  {
-    id: 'order_10484',
-    order_id: 10484,
-    order_number: '#10484',
-    order_created_utc: '2026-12-01T08:05:00Z',
-    paid_at_utc: '2026-12-01T08:05:40Z',
-    recipient_name: 'Maja Söderberg',
-    shipping_address_1: 'Drottninggatan 88',
-    shipping_postcode: '111 36',
-    shipping_city: 'Stockholm',
-    shipping_country: 'SE',
-    recipient_phone: '+46 76 301 55 12',
-    customer_note: 'Portkod 4412. Ring vid leverans om ingen öppnar.',
-    status: 'packing',
-    claimedBy: 'Marcus',
-    packedBy: '',
-    completedAt: null,
-    items: [
-      { id: '10484_1', sku: 'EC-LÅDA-DELI', product_name: 'Eldsberga Stora Charklådan (6 sorter)', quantity_to_pack: 1, done: true },
-      { id: '10484_2', sku: 'EC-SALAMI-200', product_name: 'Vitlökssalami Lufttorkad 200g', quantity_to_pack: 2, done: true },
-      { id: '10484_3', sku: 'EC-KÖTTB-600', product_name: 'Hemrullade Köttbullar Kylda 600g', quantity_to_pack: 3, done: false },
-    ],
-  },
-  {
-    id: 'order_10485',
-    order_id: 10485,
-    order_number: '#10485',
-    order_created_utc: '2026-12-01T08:19:00Z',
-    paid_at_utc: '2026-12-01T08:19:50Z',
-    recipient_name: 'Henrik Nyström',
-    shipping_address_1: 'Södra Förstadsgatan 22',
-    shipping_postcode: '211 43',
-    shipping_city: 'Malmö',
-    shipping_country: 'SE',
-    recipient_phone: '+46 70 812 33 09',
-    customer_note: '',
-    status: 'to_pack',
-    claimedBy: '',
-    packedBy: '',
-    completedAt: null,
-    items: [
-      { id: '10485_1', sku: 'EC-CHOR-360', product_name: 'Kryddig Chorizo Färskkorv 360g', quantity_to_pack: 3, done: false },
-      { id: '10485_2', sku: 'EC-BACON-280', product_name: 'Torrsaltat Hantverksbacon 280g', quantity_to_pack: 4, done: false },
-    ],
-  },
-  {
-    id: 'order_10481',
-    order_id: 10481,
-    order_number: '#10481',
-    order_created_utc: '2026-12-01T06:30:00Z',
-    paid_at_utc: '2026-12-01T06:30:11Z',
-    recipient_name: 'Karin Ekström',
-    shipping_address_1: 'Västergatan 9',
-    shipping_postcode: '432 44',
-    shipping_city: 'Varberg',
-    shipping_country: 'SE',
-    recipient_phone: '+46 72 554 19 80',
-    customer_note: '',
-    status: 'done',
-    claimedBy: 'Sara',
-    packedBy: 'Sara',
-    completedAt: '2026-12-01T07:10:00Z',
-    items: [
-      { id: '10481_1', sku: 'EC-FALUK-800', product_name: 'Gammaldags Falukorv 80% Kött 800g', quantity_to_pack: 2, done: true },
-      { id: '10481_2', sku: 'EC-PRINS-500', product_name: 'Eldsberga Prinskorv Hantverk 500g', quantity_to_pack: 2, done: true },
-    ],
-  },
-];
+const WORKER_STORAGE_KEY = 'es_packing_worker_name';
+const POLL_INTERVAL_MS = 2000;
 
 // ============================================================================
 // UTILITY HELPERS
@@ -210,23 +48,22 @@ function formatShortDate(isoString) {
 }
 
 /**
- * Groups flat rows from silver.packing_queue (one row per line item)
- * into structured order documents ready for Firestore.
+ * Groups flat rows from warehouse.packing_queue (one row per line item)
+ * into structured order documents ready for Azure Cosmos DB.
  */
 function groupFlatQueueRowsToOrders(rows) {
   const map = new Map();
   rows.forEach((row, idx) => {
-    const orderId = row.order_id ?? row.orderId;
-    if (!orderId) return;
-    const docId = `order_${orderId}`;
+    const rawId = row.order_id ?? row.orderId ?? row.id;
+    if (!rawId) return;
+    const docId = String(rawId);
 
     if (!map.has(docId)) {
       map.set(docId, {
         id: docId,
-        order_id: Number(orderId),
-        order_number: String(row.order_number || `#${orderId}`),
+        order_id: Number(rawId) || docId,
+        order_number: String(row.order_number || docId),
         order_created_utc: row.order_created_utc || new Date().toISOString(),
-        paid_at_utc: row.paid_at_utc || row.order_created_utc || new Date().toISOString(),
         recipient_name: row.recipient_name || 'Okänd mottagare',
         shipping_address_1: row.shipping_address_1 || '',
         shipping_postcode: row.shipping_postcode || '',
@@ -235,21 +72,29 @@ function groupFlatQueueRowsToOrders(rows) {
         recipient_phone: row.recipient_phone || '',
         customer_note: row.customer_note || '',
         status: 'to_pack',
-        claimedBy: '',
-        packedBy: '',
-        completedAt: null,
+        assigned_to: null,
         items: [],
       });
     }
 
     const orderObj = map.get(docId);
-    orderObj.items.push({
-      id: `${orderId}_${row.sku || idx}_${idx}`,
-      sku: String(row.sku || 'NO-SKU'),
-      product_name: String(row.product_name || 'Okänd produkt'),
-      quantity_to_pack: Number(row.quantity_to_pack || 1),
-      done: false,
-    });
+    if (Array.isArray(row.items)) {
+      row.items.forEach((it) => {
+        orderObj.items.push({
+          sku: String(it.sku || '-'),
+          product_name: String(it.product_name || 'Okänd produkt'),
+          quantity_to_pack: Number(it.quantity_to_pack || 1),
+          picked: Boolean(it.picked ?? it.done ?? false),
+        });
+      });
+    } else if (row.product_name || row.sku) {
+      orderObj.items.push({
+        sku: String(row.sku || '-'),
+        product_name: String(row.product_name || 'Okänd produkt'),
+        quantity_to_pack: Number(row.quantity_to_pack || 1),
+        picked: false,
+      });
+    }
   });
 
   return Array.from(map.values());
@@ -259,8 +104,7 @@ function groupFlatQueueRowsToOrders(rows) {
 // MAIN APPLICATION COMPONENT
 // ============================================================================
 export default function App() {
-  // Auth & Real-Time Firestore State
-  const [user, setUser] = useState(null);
+  // Azure Cosmos DB Live State
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState(null);
@@ -269,109 +113,157 @@ export default function App() {
   // Navigation & Active Worker State
   const [activeTab, setActiveTab] = useState('overview'); // 'overview' | 'worker'
   const [activeOrderId, setActiveOrderId] = useState(null);
-  const [workerName, setWorkerName] = useState('Packare 1');
+  const [workerName, setWorkerName] = useState(
+    () => localStorage.getItem(WORKER_STORAGE_KEY) || 'Packare 1'
+  );
   const [editingWorker, setEditingWorker] = useState(false);
 
   // Overview Filter & Search State
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'to_pack' | 'packing' | 'done'
   const [searchQuery, setSearchQuery] = useState('');
 
-  // UI Modals & Toast Feedback (Never using window.alert / window.confirm)
+  // UI Modals & Toast Feedback
   const [toast, setToast] = useState(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [importJsonText, setImportJsonText] = useState('');
   const [importError, setImportError] = useState('');
   const [confirmEarlyComplete, setConfirmEarlyComplete] = useState(false);
-  const [confirmResetModal, setConfirmResetModal] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
-  const showToast = (message, type = 'success') => {
+  // Prevent background polling from clobbering optimistic UI updates while a write is in flight
+  const pendingWritesRef = useRef(0);
+
+  const showToast = useCallback((message, type = 'success') => {
     setToast({ message, type, id: Date.now() });
-  };
+  }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 3200);
+    const timer = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(timer);
   }, [toast]);
 
-  // 1. Initialize Firebase Authentication FIRST
-  useEffect(() => {
-	  const initAuth = async () => {
-  if (!auth) {
-    // Local mode without Firebase configured yet
-    setUser({ uid: "local-demo-user", isAnonymous: true });
-    return;
-  }
-  try {
-    await signInAnonymously(auth);
-  } catch (err) {
-    console.error("Auth error:", err);
-  }
-};
-	if (!auth) return;
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-    });
-    return () => unsubscribe();
+  const handleWorkerNameSave = (val) => {
+    const cleaned = val.trim() || 'Packare 1';
+    setWorkerName(cleaned);
+    localStorage.setItem(WORKER_STORAGE_KEY, cleaned);
+    setEditingWorker(false);
+  };
+
+  // ============================================================================
+  // 1. FETCH ORDERS FROM /api/orders (COSMOS DB)
+  // ============================================================================
+  const fetchOrders = useCallback(async (isInitial = false) => {
+    if (pendingWritesRef.current > 0 && !isInitial) return;
+    try {
+      const res = await fetch('/api/orders', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`API-fel (${res.status})`);
+      const data = await res.json();
+
+      if (pendingWritesRef.current === 0 || isInitial) {
+        const normalized = (Array.isArray(data) ? data : []).map((doc) => ({
+          ...doc,
+          id: String(doc.id ?? doc.order_id),
+          assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
+          items: (doc.items || []).map((it, idx) => ({
+            ...it,
+            _key: it.id || `${doc.id}_${it.sku || idx}_${idx}`,
+            picked: Boolean(it.picked ?? it.done ?? false),
+          })),
+        }));
+        setOrders(normalized);
+      }
+
+      setSyncError(null);
+      setLastSyncTime(new Date());
+    } catch (err) {
+      console.error('Cosmos fetch error:', err);
+      setSyncError(err.message || 'Kunde inte nå /api/orders');
+    } finally {
+      if (isInitial) setLoading(false);
+    }
   }, []);
 
-  // 2. Real-time Firestore Listener (onSnapshot) for Live Multi-Browser Sync
   useEffect(() => {
-	if (!db || !user) {
-    setLoading(false);
-    return;
-  }
-    const ordersColRef = collection(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME);
+    fetchOrders(true);
+    const timer = setInterval(() => fetchOrders(false), POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [fetchOrders]);
 
-    const unsubscribe = onSnapshot(
-      ordersColRef,
-      async (snapshot) => {
-        setSyncError(null);
-        setLastSyncTime(new Date());
+  // ============================================================================
+  // 2. SAVE SINGLE ORDER UPDATE WITH COSMOS DB _etag CONFLICT PROTECTION
+  // ============================================================================
+  const saveOrderWithETag = async (updatedOrder) => {
+    const previousOrders = orders;
+    pendingWritesRef.current += 1;
 
-        if (snapshot.empty && loading) {
-          // Auto-seed sample orders on very first boot so multi-instance sync works immediately
-          try {
-            const batch = writeBatch(db);
-            SAMPLE_ORDERS.forEach((sample) => {
-              const docRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, sample.id);
-              batch.set(docRef, sample);
-            });
-            await batch.commit();
-          } catch (seedErr) {
-            console.error('Auto-seed error:', seedErr);
-          }
-          setLoading(false);
-          return;
-        }
+    // Strip UI-only helper keys before sending to Cosmos DB
+    const payload = {
+      ...updatedOrder,
+      items: (updatedOrder.items || []).map(({ _key, done, ...rest }) => ({
+        ...rest,
+        picked: Boolean(rest.picked ?? done ?? false),
+      })),
+    };
 
-        const fetched = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        }));
-
-        // Sort oldest-first in JavaScript memory (no Firestore composite index required)
-        fetched.sort((a, b) => {
-          const tA = new Date(a.order_created_utc || 0).getTime();
-          const tB = new Date(b.order_created_utc || 0).getTime();
-          return tA - tB;
-        });
-
-        setOrders(fetched);
-        setLoading(false);
-      },
-      (err) => {
-        console.error('Firestore snapshot error:', err);
-        setSyncError('Tappade realtidskoppling till databasen.');
-        setLoading(false);
-      }
+    // Optimistic UI update
+    setOrders((prev) =>
+      prev.map((o) => (String(o.id) === String(updatedOrder.id) ? updatedOrder : o))
     );
 
-    return () => unsubscribe();
-  }, [user]);
+    try {
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
 
-  // Derived Counts & Filtered Orders
+      if (res.status === 409) {
+        // ETag mismatch: another packer updated this order milliseconds earlier
+        setOrders(previousOrders);
+        showToast(
+          `Konflikt: Order #${updatedOrder.order_number} har precis tagits eller ändrats av en annan packare!`,
+          'error'
+        );
+        await fetchOrders(true);
+        return false;
+      }
+
+      if (!res.ok) {
+        throw new Error(`Kunde inte spara (${res.status})`);
+      }
+
+      const savedDoc = await res.json();
+      const normalizedSaved = {
+        ...savedDoc,
+        id: String(savedDoc.id ?? savedDoc.order_id),
+        assigned_to: savedDoc.assigned_to ?? savedDoc.claimedBy ?? '',
+        items: (savedDoc.items || []).map((it, idx) => ({
+          ...it,
+          _key: it.id || `${savedDoc.id}_${it.sku || idx}_${idx}`,
+          picked: Boolean(it.picked ?? it.done ?? false),
+        })),
+      };
+
+      setOrders((prev) =>
+        prev.map((o) => (String(o.id) === String(normalizedSaved.id) ? normalizedSaved : o))
+      );
+      setSyncError(null);
+      setLastSyncTime(new Date());
+      return true;
+    } catch (err) {
+      console.error('Cosmos save error:', err);
+      setOrders(previousOrders);
+      showToast(err.message || 'Fel vid sparande till databasen', 'error');
+      return false;
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+    }
+  };
+
+  // ============================================================================
+  // DERIVED COUNTS & FILTERED LISTS
+  // ============================================================================
   const counts = useMemo(() => {
     return {
       to_pack: orders.filter((o) => o.status === 'to_pack').length,
@@ -386,14 +278,14 @@ export default function App() {
     return orders.filter((order) => {
       if (statusFilter !== 'all' && order.status !== statusFilter) return false;
       if (!q) return true;
-      const matchOrderNum = (order.order_number || '').toLowerCase().includes(q);
-      const matchName = (order.recipient_name || '').toLowerCase().includes(q);
-      const matchCity = (order.shipping_city || '').toLowerCase().includes(q);
-      const matchWorker = (order.claimedBy || '').toLowerCase().includes(q);
+      const matchOrderNum = String(order.order_number || '').toLowerCase().includes(q);
+      const matchName = String(order.recipient_name || '').toLowerCase().includes(q);
+      const matchCity = String(order.shipping_city || '').toLowerCase().includes(q);
+      const matchWorker = String(order.assigned_to || '').toLowerCase().includes(q);
       const matchSku = (order.items || []).some(
         (it) =>
-          (it.sku || '').toLowerCase().includes(q) ||
-          (it.product_name || '').toLowerCase().includes(q)
+          String(it.sku || '').toLowerCase().includes(q) ||
+          String(it.product_name || '').toLowerCase().includes(q)
       );
       return matchOrderNum || matchName || matchCity || matchWorker || matchSku;
     });
@@ -401,162 +293,121 @@ export default function App() {
 
   const activeOrder = useMemo(() => {
     if (!activeOrderId) return null;
-    return orders.find((o) => o.id === activeOrderId) || null;
+    return orders.find((o) => String(o.id) === String(activeOrderId)) || null;
   }, [orders, activeOrderId]);
 
   // ============================================================================
-  // FIRESTORE REAL-TIME MUTATION HANDLERS
+  // ORDER ACTION HANDLERS
   // ============================================================================
   const handleClaimOrder = async (order) => {
-    if (!user || !order) return;
-    const cleanWorker = workerName.trim() || 'Packare';
-
-    // Immediately switch UI for zero-latency warehouse feel
-    setActiveOrderId(order.id);
-    setActiveTab('worker');
-    setConfirmEarlyComplete(false);
+    if (!order) return;
+    const cleanWorker = workerName.trim() || 'Packare 1';
 
     if (order.status === 'done') {
+      setActiveOrderId(String(order.id));
+      setActiveTab('worker');
       return;
     }
 
-    try {
-      const orderRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, order.id);
-      await updateDoc(orderRef, {
-        status: 'packing',
-        claimedBy: cleanWorker,
-        claimedAt: new Date().toISOString(),
-      });
-      showToast(`Order ${order.order_number} tilldelad ${cleanWorker}`, 'info');
-    } catch (err) {
-      console.error('Error claiming order:', err);
-      showToast('Kunde inte låsa ordern i databasen', 'error');
+    const updated = {
+      ...order,
+      status: 'packing',
+      assigned_to: cleanWorker,
+      started_at_utc: order.started_at_utc || new Date().toISOString(),
+    };
+
+    const ok = await saveOrderWithETag(updated);
+    if (ok) {
+      setActiveOrderId(String(order.id));
+      setActiveTab('worker');
+      setConfirmEarlyComplete(false);
+      showToast(`Order #${order.order_number} tilldelad ${cleanWorker}`, 'info');
     }
   };
 
   const handleReleaseOrder = async (order) => {
-    if (!user || !order) return;
-    try {
-      const orderRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, order.id);
-      await updateDoc(orderRef, {
-        status: 'to_pack',
-        claimedBy: '',
-      });
+    if (!order) return;
+    const updated = {
+      ...order,
+      status: 'to_pack',
+      assigned_to: null,
+    };
+
+    const ok = await saveOrderWithETag(updated);
+    if (ok) {
       setActiveOrderId(null);
       setActiveTab('overview');
-      showToast(`Order ${order.order_number} återförd till Att packa`, 'info');
-    } catch (err) {
-      console.error('Error releasing order:', err);
-      showToast('Kunde inte släppa ordern', 'error');
+      showToast(`Order #${order.order_number} återförd till Att packa`, 'info');
     }
   };
 
-  const handleToggleItemDone = async (order, itemId, targetDoneState) => {
-    if (!user || !order) return;
-    const updatedItems = (order.items || []).map((item) =>
-      item.id === itemId ? { ...item, done: targetDoneState } : item
+  const handleToggleItemDone = async (order, itemIndex, targetPickedState) => {
+    if (!order) return;
+    const updatedItems = (order.items || []).map((item, idx) =>
+      idx === itemIndex ? { ...item, picked: targetPickedState } : item
     );
 
-    try {
-      const orderRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, order.id);
-      await updateDoc(orderRef, {
-        items: updatedItems,
-        // Ensure status stays 'packing' if an item is modified
-        status: order.status === 'to_pack' ? 'packing' : order.status,
-        claimedBy: order.claimedBy || workerName.trim() || 'Packare',
-      });
-    } catch (err) {
-      console.error('Error updating item state:', err);
-      showToast('Kunde inte uppdatera artikelstatus', 'error');
-    }
+    const updated = {
+      ...order,
+      items: updatedItems,
+      status: order.status === 'to_pack' ? 'packing' : order.status,
+      assigned_to: order.assigned_to || workerName.trim() || 'Packare 1',
+    };
+
+    await saveOrderWithETag(updated);
   };
 
   const handleCompleteOrder = async (order, forceAllDone = false) => {
-    if (!user || !order) return;
-    const cleanWorker = workerName.trim() || order.claimedBy || 'Packare';
+    if (!order) return;
+    const cleanWorker = workerName.trim() || order.assigned_to || 'Packare 1';
 
     const finalizedItems = forceAllDone
-      ? (order.items || []).map((it) => ({ ...it, done: true }))
+      ? (order.items || []).map((it) => ({ ...it, picked: true }))
       : order.items || [];
 
-    try {
-      const orderRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, order.id);
-      await updateDoc(orderRef, {
-        status: 'done',
-        items: finalizedItems,
-        packedBy: cleanWorker,
-        completedAt: new Date().toISOString(),
-      });
+    const updated = {
+      ...order,
+      status: 'done',
+      items: finalizedItems,
+      completed_by: cleanWorker,
+      completed_at_utc: new Date().toISOString(),
+    };
 
+    const ok = await saveOrderWithETag(updated);
+    if (ok) {
       setConfirmEarlyComplete(false);
-      showToast(`Order ${order.order_number} markerad som KLAR!`, 'success');
+      showToast(`Order #${order.order_number} markerad som KLAR!`, 'success');
 
-      // Find next oldest order waiting in 'to_pack' so worker can keep moving fast
-      const nextOrder = orders.find((o) => o.id !== order.id && o.status === 'to_pack');
-      if (nextOrder) {
-        setActiveOrderId(null);
-      } else {
-        setActiveOrderId(null);
+      const nextOrder = orders.find((o) => String(o.id) !== String(order.id) && o.status === 'to_pack');
+      setActiveOrderId(null);
+      if (!nextOrder) {
         setActiveTab('overview');
       }
-    } catch (err) {
-      console.error('Error completing order:', err);
-      showToast('Kunde inte klarmarkera ordern', 'error');
     }
   };
 
   const handleReopenDoneOrder = async (order) => {
-    if (!user || !order) return;
-    const cleanWorker = workerName.trim() || 'Packare';
-    try {
-      const orderRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, order.id);
-      await updateDoc(orderRef, {
-        status: 'packing',
-        claimedBy: cleanWorker,
-        completedAt: null,
-      });
-      setActiveOrderId(order.id);
+    if (!order) return;
+    const cleanWorker = workerName.trim() || 'Packare 1';
+    const updated = {
+      ...order,
+      status: 'packing',
+      assigned_to: cleanWorker,
+      completed_at_utc: null,
+    };
+
+    const ok = await saveOrderWithETag(updated);
+    if (ok) {
+      setActiveOrderId(String(order.id));
       setActiveTab('worker');
-      showToast(`Order ${order.order_number} öppnad igen för kontroll`, 'info');
-    } catch (err) {
-      console.error('Error reopening order:', err);
-      showToast('Kunde inte öppna ordern igen', 'error');
-    }
-  };
-
-  const handleResetSampleData = async () => {
-    if (!user) return;
-    setBusyAction(true);
-    try {
-      const colRef = collection(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME);
-      const existing = await getDocs(colRef);
-      const batch = writeBatch(db);
-
-      existing.docs.forEach((d) => {
-        batch.delete(d.ref);
-      });
-
-      SAMPLE_ORDERS.forEach((sample) => {
-        const newRef = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, sample.id);
-        batch.set(newRef, sample);
-      });
-
-      await batch.commit();
-      setActiveOrderId(null);
-      setConfirmResetModal(false);
-      showToast('Exempelordrar återställda i realtid för alla enheter', 'success');
-    } catch (err) {
-      console.error('Reset error:', err);
-      showToast('Fel vid återställning av data', 'error');
-    } finally {
-      setBusyAction(false);
+      showToast(`Order #${order.order_number} öppnad igen för kontroll`, 'info');
     }
   };
 
   const handleImportSilverQueue = async () => {
     setImportError('');
     if (!importJsonText.trim()) {
-      setImportError('Klistra in JSON från silver.packing_queue först.');
+      setImportError('Klistra in JSON från warehouse.packing_queue först.');
       return;
     }
 
@@ -571,18 +422,21 @@ export default function App() {
       }
 
       setBusyAction(true);
-      const batch = writeBatch(db);
-      groupedOrders.forEach((ord) => {
-        const ref = doc(db, 'artifacts', appId, 'public', 'data', COLLECTION_NAME, ord.id);
-        batch.set(ref, ord);
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(groupedOrders),
       });
-      await batch.commit();
+
+      if (!res.ok) throw new Error(`Serverfel (${res.status})`);
+      const inserted = await res.json();
 
       setShowImportModal(false);
       setImportJsonText('');
-      showToast(`Importerade ${groupedOrders.length} ordrar från silver.packing_queue`, 'success');
+      await fetchOrders(true);
+      showToast(`Importerade ${inserted.length} nya ordrar till Cosmos DB`, 'success');
     } catch (err) {
-      setImportError(`Ogiltig JSON: ${err.message}`);
+      setImportError(`Importfel: ${err.message}`);
     } finally {
       setBusyAction(false);
     }
@@ -592,14 +446,14 @@ export default function App() {
   // SUB-COMPONENTS FOR CLARITY & SPEED
   // ============================================================================
   const renderOrderCard = (order) => {
-    const totalQty = (order.items || []).reduce((acc, it) => acc + (it.quantity_to_pack || 1), 0);
+    const totalQty = (order.items || []).reduce((acc, it) => acc + (Number(it.quantity_to_pack) || 1), 0);
     const doneQty = (order.items || [])
-      .filter((it) => it.done)
-      .reduce((acc, it) => acc + (it.quantity_to_pack || 1), 0);
+      .filter((it) => it.picked)
+      .reduce((acc, it) => acc + (Number(it.quantity_to_pack) || 1), 0);
     const isClaimedByOther =
       order.status === 'packing' &&
-      order.claimedBy &&
-      order.claimedBy.toLowerCase() !== workerName.trim().toLowerCase();
+      order.assigned_to &&
+      order.assigned_to.toLowerCase() !== workerName.trim().toLowerCase();
 
     return (
       <div
@@ -612,12 +466,11 @@ export default function App() {
             : 'border-slate-200 hover:border-slate-300'
         }`}
       >
-        {/* Top Row: Order Number, Timestamp & Status Badge */}
         <div>
           <div className="flex items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2">
               <span className="text-lg font-extrabold tracking-tight text-slate-900">
-                {order.order_number}
+                #{String(order.order_number).replace(/^#/, '')}
               </span>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
                 <Clock className="w-3 h-3" />
@@ -633,7 +486,7 @@ export default function App() {
             {order.status === 'packing' && (
               <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
                 <span className="w-1.5 h-1.5 rounded-full bg-indigo-600 animate-pulse" />
-                {order.claimedBy || 'Pågår'}
+                {order.assigned_to || 'Pågår'}
               </span>
             )}
             {order.status === 'done' && (
@@ -644,7 +497,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Recipient & Destination */}
           <div className="text-sm font-semibold text-slate-800">{order.recipient_name}</div>
           <div className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
             <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -653,7 +505,6 @@ export default function App() {
             </span>
           </div>
 
-          {/* Highlighted Customer Note if present */}
           {order.customer_note && (
             <div className="mt-2.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-1.5">
               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -661,20 +512,19 @@ export default function App() {
             </div>
           )}
 
-          {/* Compact Item Preview */}
           <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">
             {(order.items || []).slice(0, 3).map((item) => (
-              <div key={item.id} className="flex items-center justify-between text-xs">
+              <div key={item._key} className="flex items-center justify-between text-xs">
                 <span
                   className={`truncate pr-2 ${
-                    item.done ? 'line-through text-slate-400' : 'text-slate-700 font-medium'
+                    item.picked ? 'line-through text-slate-400' : 'text-slate-700 font-medium'
                   }`}
                 >
                   {item.product_name}
                 </span>
                 <span
                   className={`shrink-0 font-bold px-1.5 py-0.2 rounded ${
-                    item.done
+                    item.picked
                       ? 'bg-emerald-100 text-emerald-700'
                       : 'bg-slate-100 text-slate-800'
                   }`}
@@ -691,7 +541,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Footer: Total Units & Fast Action Button */}
         <div className="pt-2 flex items-center justify-between gap-2">
           <div className="text-xs font-semibold text-slate-500">
             {order.status === 'packing' ? (
@@ -748,10 +597,10 @@ export default function App() {
   // ============================================================================
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans antialiased">
-      {/* TOP BAR: BRANDING, SYNC STATUS, WORKER IDENTITY & DATA TOOLS */}
+      {/* TOP BAR */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          {/* Brand & Live Sync Pill */}
+          {/* Brand & Cosmos Live Pill */}
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center font-black text-sm tracking-tight shadow-xs">
               EC
@@ -774,10 +623,10 @@ export default function App() {
                 ) : (
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    Live Sync Active
+                    Azure Cosmos Live ({orders.length} ordrar)
                     {lastSyncTime && (
                       <span className="text-slate-400 font-normal hidden md:inline">
-                        ({lastSyncTime.toLocaleTimeString('sv-SE')})
+                        • {lastSyncTime.toLocaleTimeString('sv-SE')}
                       </span>
                     )}
                   </span>
@@ -786,7 +635,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Primary Navigation Tabs (Overview vs Worker) */}
+          {/* Primary Navigation Tabs */}
           <nav className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
               onClick={() => setActiveTab('overview')}
@@ -815,24 +664,24 @@ export default function App() {
               <span>Packa (Worker)</span>
               {activeOrder && (
                 <span className="px-1.5 py-0.2 text-xs rounded-md bg-indigo-500 text-white font-extrabold">
-                  {activeOrder.order_number}
+                  #{String(activeOrder.order_number).replace(/^#/, '')}
                 </span>
               )}
             </button>
           </nav>
 
-          {/* Right Controls: Worker Name & Queue Tools */}
+          {/* Right Controls: Worker Identity & Queue Import */}
           <div className="flex items-center gap-2">
-            {/* Worker Identity Selector */}
             <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
               <User className="w-4 h-4 text-slate-500 mr-1.5 shrink-0" />
               {editingWorker ? (
                 <input
                   type="text"
-                  value={workerName}
-                  onChange={(e) => setWorkerName(e.target.value)}
-                  onBlur={() => setEditingWorker(false)}
-                  onKeyDown={(e) => e.key === 'Enter' && setEditingWorker(false)}
+                  defaultValue={workerName}
+                  onBlur={(e) => handleWorkerNameSave(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleWorkerNameSave(e.currentTarget.value);
+                  }}
                   autoFocus
                   className="w-24 sm:w-28 text-xs font-bold text-slate-900 bg-white border border-indigo-400 rounded px-1.5 py-0.5 outline-none"
                 />
@@ -842,29 +691,18 @@ export default function App() {
                   title="Klicka för att byta namn på packare"
                   className="text-xs font-bold text-slate-800 hover:text-indigo-600 cursor-pointer truncate max-w-[90px] sm:max-w-[120px]"
                 >
-                  {workerName || 'Ange namn'}
+                  {workerName}
                 </button>
               )}
             </div>
 
-            {/* Import JSON from silver.packing_queue */}
             <button
               onClick={() => setShowImportModal(true)}
-              title="Importera JSON från silver.packing_queue"
+              title="Importera JSON från warehouse.packing_queue"
               className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
               <span>Importera kö</span>
-            </button>
-
-            {/* Reset / Seed Sample Orders */}
-            <button
-              onClick={() => setConfirmResetModal(true)}
-              title="Återställ exempelordrar"
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-600 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">Återställ demo</span>
             </button>
           </div>
         </div>
@@ -885,9 +723,7 @@ export default function App() {
       ======================================================================== */}
       {activeTab === 'overview' && (
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
-          {/* Top KPI Summary Cards & Search Controls */}
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
-            {/* Status Filter Pills */}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => setStatusFilter('all')}
@@ -937,7 +773,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Instant Search Bar */}
             <div className="relative w-full lg:w-80">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -960,10 +795,9 @@ export default function App() {
 
           {loading ? (
             <div className="bg-white rounded-xl border border-slate-200 p-12 text-center text-slate-500 font-medium">
-              Ansluter till live-databas...
+              Ansluter till Azure Cosmos DB...
             </div>
           ) : statusFilter === 'all' ? (
-            /* 3-COLUMN KANBAN BOARD FOR INSTANT WAREHOUSE VISIBILITY */
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
               {/* Column 1: TO PACK */}
               <section className="bg-slate-100/80 rounded-2xl p-3.5 border border-slate-200/80">
@@ -1041,7 +875,6 @@ export default function App() {
               </section>
             </div>
           ) : (
-            /* FILTERED SINGLE-STATUS GRID */
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredOrders.map((order) => renderOrderCard(order))}
               {filteredOrders.length === 0 && (
@@ -1060,7 +893,6 @@ export default function App() {
       {activeTab === 'worker' && (
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
           {!activeOrder ? (
-            /* QUICK-PICK NEXT ORDER QUEUE WHEN NO ORDER IS CURRENTLY OPEN */
             <div className="max-w-3xl mx-auto">
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
                 <div className="flex items-center justify-between mb-4">
@@ -1081,7 +913,6 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Resume orders already claimed by this worker */}
                 {orders.filter((o) => o.status === 'packing').length > 0 && (
                   <div className="mb-6">
                     <div className="text-xs font-extrabold uppercase tracking-wider text-indigo-700 mb-2">
@@ -1099,10 +930,10 @@ export default function App() {
                             <div>
                               <div className="flex items-center gap-2">
                                 <span className="font-extrabold text-slate-900">
-                                  {ord.order_number}
+                                  #{String(ord.order_number).replace(/^#/, '')}
                                 </span>
                                 <span className="text-xs font-bold px-2 py-0.5 rounded bg-indigo-600 text-white">
-                                  Packas av {ord.claimedBy || 'Okänd'}
+                                  Packas av {ord.assigned_to || 'Okänd'}
                                 </span>
                               </div>
                               <div className="text-xs text-slate-600 mt-0.5">
@@ -1119,7 +950,6 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Ready to pack queue */}
                 <div className="text-xs font-extrabold uppercase tracking-wider text-slate-500 mb-2">
                   Väntar i kö ({counts.to_pack})
                 </div>
@@ -1128,7 +958,7 @@ export default function App() {
                     .filter((o) => o.status === 'to_pack')
                     .map((ord, idx) => {
                       const totalUnits = (ord.items || []).reduce(
-                        (sum, it) => sum + (it.quantity_to_pack || 1),
+                        (sum, it) => sum + (Number(it.quantity_to_pack) || 1),
                         0
                       );
                       return (
@@ -1144,7 +974,7 @@ export default function App() {
                           <div>
                             <div className="flex items-center gap-2">
                               <span className="text-base font-extrabold text-slate-900">
-                                {ord.order_number}
+                                #{String(ord.order_number).replace(/^#/, '')}
                               </span>
                               {idx === 0 && (
                                 <span className="text-[11px] font-extrabold px-2 py-0.5 rounded bg-amber-500 text-white">
@@ -1189,22 +1019,22 @@ export default function App() {
               </div>
             </div>
           ) : (
-            /* ACTIVE ORDER PACKING WORKSPACE */
             (() => {
-              const items = activeOrder.items || [];
-              const toHandleItems = items.filter((it) => !it.done);
-              const doneItems = items.filter((it) => it.done);
-              const totalCount = items.length;
+              const itemsWithIndex = (activeOrder.items || []).map((it, idx) => ({
+                ...it,
+                originalIndex: idx,
+              }));
+              const toHandleItems = itemsWithIndex.filter((it) => !it.picked);
+              const doneItems = itemsWithIndex.filter((it) => it.picked);
+              const totalCount = itemsWithIndex.length;
               const doneCount = doneItems.length;
               const allItemsDone = totalCount > 0 && toHandleItems.length === 0;
               const progressPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
               return (
                 <div className="space-y-5">
-                  {/* Active Order Header Card */}
                   <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs">
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                      {/* Left: Order Info & Address */}
                       <div className="space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2.5">
                           <button
@@ -1216,12 +1046,12 @@ export default function App() {
                           </button>
 
                           <h2 className="text-2xl font-black tracking-tight text-slate-900">
-                            Order {activeOrder.order_number}
+                            Order #{String(activeOrder.order_number).replace(/^#/, '')}
                           </h2>
 
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-900">
                             <User className="w-3.5 h-3.5" />
-                            Packas av: {activeOrder.claimedBy || workerName}
+                            Packas av: {activeOrder.assigned_to || workerName}
                           </span>
                         </div>
 
@@ -1243,7 +1073,6 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Right: Release Order & Complete Order CTA */}
                       <div className="flex flex-wrap items-center gap-2.5">
                         {activeOrder.status !== 'done' && (
                           <button
@@ -1274,7 +1103,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Customer Note Alert Box */}
                     {activeOrder.customer_note && (
                       <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center gap-2.5">
                         <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
@@ -1287,7 +1115,6 @@ export default function App() {
                       </div>
                     )}
 
-                    {/* Progress Bar */}
                     <div className="mt-4 pt-3 border-t border-slate-100">
                       <div className="flex items-center justify-between text-xs font-extrabold mb-1.5">
                         <span className="text-slate-600">
@@ -1308,14 +1135,13 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Early Completion Confirmation Inline Banner (if items remain in To Handle) */}
                   {confirmEarlyComplete && !allItemsDone && (
                     <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 text-sm text-amber-950">
                         <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
                         <span>
                           Det finns fortfarande <strong>{toHandleItems.length} oplockade rader</strong> i
-                          "Att plocka". Vill du markera hela ordern som klar ändå?
+                          &quot;Att plocka&quot;. Vill du markera hela ordern som klar ändå?
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1335,9 +1161,9 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* TWO-COLUMN PICKING WORKSPACE: "TO HANDLE" vs "DONE" */}
+                  {/* TWO-COLUMN PICKING WORKSPACE */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-                    {/* LEFT LIST: TO HANDLE (CLICK ANYWHERE ON ITEM TO MOVE TO DONE) */}
+                    {/* LEFT LIST: TO HANDLE */}
                     <section className="bg-white rounded-2xl border-2 border-slate-200 p-4 sm:p-5 shadow-xs">
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
@@ -1372,12 +1198,13 @@ export default function App() {
                         <div className="space-y-2.5">
                           {toHandleItems.map((item) => (
                             <button
-                              key={item.id}
-                              onClick={() => handleToggleItemDone(activeOrder, item.id, true)}
+                              key={item._key}
+                              onClick={() =>
+                                handleToggleItemDone(activeOrder, item.originalIndex, true)
+                              }
                               className="w-full text-left p-4 rounded-xl border-2 border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 active:bg-emerald-100/60 transition-colors flex items-center justify-between gap-4 group cursor-pointer"
                             >
                               <div className="flex items-center gap-3.5 min-w-0">
-                                {/* Prominent Quantity Box */}
                                 <div className="w-14 h-14 rounded-xl bg-slate-900 group-hover:bg-emerald-600 text-white flex flex-col items-center justify-center shrink-0 transition-colors">
                                   <span className="text-xl font-black leading-none">
                                     {item.quantity_to_pack}x
@@ -1409,7 +1236,7 @@ export default function App() {
                       )}
                     </section>
 
-                    {/* RIGHT LIST: DONE (CLICK ITEM OR BACK ARROW BUTTON TO SEND BACK TO TO HANDLE) */}
+                    {/* RIGHT LIST: DONE */}
                     <section className="bg-white rounded-2xl border-2 border-emerald-200/80 p-4 sm:p-5 shadow-xs">
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
@@ -1431,26 +1258,27 @@ export default function App() {
                         <div className="space-y-2.5">
                           {doneItems.map((item) => (
                             <div
-                              key={item.id}
-                              onClick={() => handleToggleItemDone(activeOrder, item.id, false)}
+                              key={item._key}
+                              onClick={() =>
+                                handleToggleItemDone(activeOrder, item.originalIndex, false)
+                              }
                               role="button"
                               tabIndex={0}
                               onKeyDown={(e) => {
                                 if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  handleToggleItemDone(activeOrder, item.id, false);
+                                  handleToggleItemDone(activeOrder, item.originalIndex, false);
                                 }
                               }}
                               title="Klicka för att flytta tillbaka till Att plocka"
                               className="w-full p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 hover:bg-amber-50/70 hover:border-amber-300 transition-colors flex items-center justify-between gap-3 group cursor-pointer"
                             >
                               <div className="flex items-center gap-3 min-w-0">
-                                {/* Back Arrow Undo Button */}
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    handleToggleItemDone(activeOrder, item.id, false);
+                                    handleToggleItemDone(activeOrder, item.originalIndex, false);
                                   }}
                                   title="Flytta tillbaka till Att plocka"
                                   className="w-10 h-10 rounded-xl bg-white border border-slate-200 group-hover:border-amber-400 group-hover:bg-amber-500 group-hover:text-white text-slate-600 flex items-center justify-center shrink-0 shadow-2xs transition-colors cursor-pointer"
@@ -1473,7 +1301,7 @@ export default function App() {
                               </div>
 
                               <span className="text-xs font-bold text-emerald-700 group-hover:text-amber-800 shrink-0">
-                                {`Ångra`}
+                                Ångra
                               </span>
                             </div>
                           ))}
@@ -1489,14 +1317,14 @@ export default function App() {
       )}
 
       {/* ========================================================================
-          MODAL 1: IMPORT JSON FROM silver.packing_queue
+          MODAL: IMPORT JSON FROM warehouse.packing_queue
       ======================================================================== */}
       {showImportModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-xl w-full p-6 shadow-xl">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-lg font-extrabold text-slate-900">
-                Importera ordrar från silver.packing_queue
+                Importera ordrar från warehouse.packing_queue
               </h3>
               <button
                 onClick={() => setShowImportModal(false)}
@@ -1506,14 +1334,17 @@ export default function App() {
               </button>
             </div>
             <p className="text-xs text-slate-600 mb-3 leading-relaxed">
-              Klistra in en JSON-array med rader från <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">silver.packing_queue</code> (med fälten{' '}
-              <code className="font-mono">order_id, order_number, recipient_name, sku, product_name, quantity_to_pack</code>). Raderna grupperas automatiskt per order och synkas direkt till alla packstationer.
+              Klistra in en JSON-array med rader från{' '}
+              <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">
+                warehouse.packing_queue
+              </code>
+              . Raderna grupperas automatiskt per order och laddas upp till Azure Cosmos DB (befintliga ordrar skrivs inte över).
             </p>
             <textarea
               rows={7}
               value={importJsonText}
               onChange={(e) => setImportJsonText(e.target.value)}
-              placeholder='[{"order_id": 10501, "order_number": "#10501", "recipient_name": "Erik Svensson", "shipping_postcode": "302 45", "shipping_city": "Halmstad", "shipping_country": "SE", "sku": "EC-PRINS-500", "product_name": "Eldsberga Prinskorv 500g", "quantity_to_pack": 2}]'
+              placeholder='[{"order_id": 10501, "order_number": "10501", "recipient_name": "Erik Svensson", "shipping_postcode": "302 45", "shipping_city": "Halmstad", "shipping_country": "SE", "sku": "EC-PRINS-500", "product_name": "Eldsberga Prinskorv 500g", "quantity_to_pack": 2}]'
               className="w-full p-3 rounded-xl border border-slate-300 font-mono text-xs text-slate-800 focus:outline-none focus:border-slate-500"
             />
             {importError && (
@@ -1531,38 +1362,7 @@ export default function App() {
                 disabled={busyAction}
                 className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
               >
-                {busyAction ? 'Importerar...' : 'Ladda upp till packkö'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================
-          MODAL 2: CONFIRM RESET SAMPLE ORDERS
-      ======================================================================== */}
-      {confirmResetModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-xl">
-            <h3 className="text-lg font-extrabold text-slate-900 mb-2">
-              Återställ exempelordrar?
-            </h3>
-            <p className="text-sm text-slate-600 mb-5">
-              Detta återställer demokön med 5 ordrar för Eldsberga Chark i den delade databasen så alla öppna webbläsare uppdateras.
-            </p>
-            <div className="flex items-center justify-end gap-2">
-              <button
-                onClick={() => setConfirmResetModal(false)}
-                className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
-              >
-                Avbryt
-              </button>
-              <button
-                onClick={handleResetSampleData}
-                disabled={busyAction}
-                className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
-              >
-                {busyAction ? 'Återställer...' : 'Återställ nu'}
+                {busyAction ? 'Importerar...' : 'Ladda upp till Cosmos DB'}
               </button>
             </div>
           </div>
