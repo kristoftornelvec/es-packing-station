@@ -6,7 +6,7 @@ function getContainer() {
   return client.database("packing_db").container("orders");
 }
 
-// GET /api/orders -> fetches all active/done packing orders sorted oldest-first
+// GET /api/orders -> fetches all active/done packing orders sorted oldest-first (excludes config docs)
 app.http("getOrders", {
   methods: ["GET"],
   authLevel: "anonymous",
@@ -15,11 +15,13 @@ app.http("getOrders", {
     try {
       const container = getContainer();
       const { resources } = await container.items
-        .query("SELECT * FROM c ORDER BY c.order_created_utc ASC")
+        .query(
+          "SELECT * FROM c WHERE NOT IS_DEFINED(c.doc_type) OR c.doc_type != 'config' ORDER BY c.order_created_utc ASC"
+        )
         .fetchAll();
       return { status: 200, jsonBody: resources };
     } catch (err) {
-      context.error("Cosmos GET error:", err);
+      context.error("Cosmos GET orders error:", err);
       return { status: 500, jsonBody: { error: err.message } };
     }
   },
@@ -35,8 +37,6 @@ app.http("upsertOrders", {
       const body = await request.json();
       const container = getContainer();
 
-      // 1. Bulk import (array of orders from warehouse.packing_queue):
-      // Uses create() so existing active/completed orders are never overwritten
       if (Array.isArray(body)) {
         const results = [];
         for (const item of body) {
@@ -53,8 +53,6 @@ app.http("upsertOrders", {
         return { status: 200, jsonBody: results };
       }
 
-      // 2. Single-order update (claim, toggle picked item, complete, reopen):
-      // Enforces optimistic concurrency via Cosmos DB _etag (IfMatch)
       const id = String(body.id || body.order_id);
       const { _etag, _rid, _self, _attachments, _ts, ...cleanFields } = body;
       const docToSave = { ...cleanFields, id };
@@ -78,7 +76,54 @@ app.http("upsertOrders", {
           },
         };
       }
-      context.error("Cosmos POST error:", err);
+      context.error("Cosmos POST orders error:", err);
+      return { status: 500, jsonBody: { error: err.message } };
+    }
+  },
+});
+
+// GET /api/packers -> fetches shared packer roster & PIN settings
+app.http("getPackers", {
+  methods: ["GET"],
+  authLevel: "anonymous",
+  route: "packers",
+  handler: async (request, context) => {
+    try {
+      const container = getContainer();
+      const { resources } = await container.items
+        .query("SELECT * FROM c WHERE c.id = 'packers_config'")
+        .fetchAll();
+
+      if (resources.length === 0) {
+        return { status: 200, jsonBody: { id: "packers_config", packers: [] } };
+      }
+      return { status: 200, jsonBody: resources[0] };
+    } catch (err) {
+      context.error("Cosmos GET packers error:", err);
+      return { status: 500, jsonBody: { error: err.message } };
+    }
+  },
+});
+
+// POST /api/packers -> saves shared packer roster & PIN settings
+app.http("savePackers", {
+  methods: ["POST"],
+  authLevel: "anonymous",
+  route: "packers",
+  handler: async (request, context) => {
+    try {
+      const body = await request.json();
+      const container = getContainer();
+      const doc = {
+        id: "packers_config",
+        doc_type: "config",
+        packers: Array.isArray(body.packers) ? body.packers : [],
+        updated_at_utc: new Date().toISOString(),
+      };
+      const { resource } = await container.items.upsert(doc);
+      return { status: 200, jsonBody: resource };
+    } catch (err) {
+      context.error("Cosmos POST packers error:", err);
       return { status: 500, jsonBody: { error: err.message } };
     }
   },
