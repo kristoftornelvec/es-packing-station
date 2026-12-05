@@ -19,10 +19,22 @@ import {
   X,
   Layers,
   ShieldCheck,
+  ChevronDown,
+  Lock,
+  Unlock,
+  Plus,
+  Trash2,
+  Settings,
+  KeyRound,
 } from 'lucide-react';
 
-const WORKER_STORAGE_KEY = 'es_packing_worker_name';
+const WORKER_ID_STORAGE_KEY = 'es_packing_selected_packer_id';
+const WORKER_NAME_STORAGE_KEY = 'es_packing_worker_name';
 const POLL_INTERVAL_MS = 2000;
+
+const DEFAULT_PACKERS = [
+  { id: 'packer_default_1', name: 'Packare 1', pinEnabled: false, pin: '' },
+];
 
 // ============================================================================
 // UTILITY HELPERS
@@ -47,13 +59,9 @@ function formatShortDate(isoString) {
   }
 }
 
-/**
- * Groups flat rows from warehouse.packing_queue (one row per line item)
- * into structured order documents ready for Azure Cosmos DB.
- */
 function groupFlatQueueRowsToOrders(rows) {
   const map = new Map();
-  rows.forEach((row, idx) => {
+  rows.forEach((row) => {
     const rawId = row.order_id ?? row.orderId ?? row.id;
     if (!rawId) return;
     const docId = String(rawId);
@@ -110,16 +118,38 @@ export default function App() {
   const [syncError, setSyncError] = useState(null);
   const [lastSyncTime, setLastSyncTime] = useState(null);
 
-  // Navigation & Active Worker State
-  const [activeTab, setActiveTab] = useState('overview'); // 'overview' | 'worker'
+  // Navigation State ('overview' | 'worker' | 'admin')
+  const [activeTab, setActiveTab] = useState('overview');
   const [activeOrderId, setActiveOrderId] = useState(null);
-  const [workerName, setWorkerName] = useState(
-    () => localStorage.getItem(WORKER_STORAGE_KEY) || 'Packare 1'
+
+  // Shared Packers Roster & Active Selected Packer State
+  const [packers, setPackers] = useState(DEFAULT_PACKERS);
+  const [selectedPackerId, setSelectedPackerId] = useState(
+    () => localStorage.getItem(WORKER_ID_STORAGE_KEY) || 'packer_default_1'
   );
-  const [editingWorker, setEditingWorker] = useState(false);
+  const [workerName, setWorkerName] = useState(
+    () => localStorage.getItem(WORKER_NAME_STORAGE_KEY) || 'Packare 1'
+  );
+
+  // Header Packer Dropdown & PIN Verification Modal State
+  const [showPackerDropdown, setShowPackerDropdown] = useState(false);
+  const [pinChallengePacker, setPinChallengePacker] = useState(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const dropdownRef = useRef(null);
+  const pinInputRef = useRef(null);
+
+  // Admin Tab Form State
+  const [newPackerName, setNewPackerName] = useState('');
+  const [newPackerPinEnabled, setNewPackerPinEnabled] = useState(false);
+  const [newPackerPin, setNewPackerPin] = useState('');
+  const [adminFormError, setAdminFormError] = useState('');
+  const [savingPackers, setSavingPackers] = useState(false);
+  const [editingPinId, setEditingPinId] = useState(null);
+  const [editingPinValue, setEditingPinValue] = useState('');
 
   // Overview Filter & Search State
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'to_pack' | 'packing' | 'done'
+  const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // UI Modals & Toast Feedback
@@ -130,7 +160,6 @@ export default function App() {
   const [confirmEarlyComplete, setConfirmEarlyComplete] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
 
-  // Prevent background polling from clobbering optimistic UI updates while a write is in flight
   const pendingWritesRef = useRef(0);
 
   const showToast = useCallback((message, type = 'success') => {
@@ -143,20 +172,65 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const handleWorkerNameSave = (val) => {
-    const cleaned = val.trim() || 'Packare 1';
-    setWorkerName(cleaned);
-    localStorage.setItem(WORKER_STORAGE_KEY, cleaned);
-    setEditingWorker(false);
-  };
+  // Close packer dropdown when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
+        setShowPackerDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Auto-focus PIN input when PIN modal opens
+  useEffect(() => {
+    if (pinChallengePacker && pinInputRef.current) {
+      pinInputRef.current.focus();
+    }
+  }, [pinChallengePacker]);
 
   // ============================================================================
-  // 1. FETCH ORDERS FROM /api/orders (COSMOS DB)
+  // 1. FETCH ORDERS & PACKERS ROSTER FROM COSMOS DB
   // ============================================================================
+  const fetchPackers = useCallback(async () => {
+    try {
+      const res = await fetch('/api/packers', { cache: 'no-store' });
+      if (res.status === 401 || res.status === 403) return;
+      if (!res.ok) return;
+      const data = await res.json();
+      const list = Array.isArray(data.packers) && data.packers.length > 0
+        ? data.packers
+        : DEFAULT_PACKERS;
+      setPackers(list);
+
+      // Keep active packer name synced if renamed or fallback to first available
+      setSelectedPackerId((currentId) => {
+        const match = list.find((p) => p.id === currentId);
+        if (match) {
+          setWorkerName(match.name);
+          localStorage.setItem(WORKER_NAME_STORAGE_KEY, match.name);
+          return match.id;
+        }
+        const fallback = list[0];
+        setWorkerName(fallback.name);
+        localStorage.setItem(WORKER_ID_STORAGE_KEY, fallback.id);
+        localStorage.setItem(WORKER_NAME_STORAGE_KEY, fallback.name);
+        return fallback.id;
+      });
+    } catch (err) {
+      console.error('Packers fetch error:', err);
+    }
+  }, []);
+
   const fetchOrders = useCallback(async (isInitial = false) => {
     if (pendingWritesRef.current > 0 && !isInitial) return;
     try {
       const res = await fetch('/api/orders', { cache: 'no-store' });
+      if (res.status === 401 || res.status === 403) {
+        window.location.href = '/.auth/login/aad?post_login_redirect_uri=/';
+        return;
+      }
       if (!res.ok) throw new Error(`API-fel (${res.status})`);
       const data = await res.json();
 
@@ -186,18 +260,161 @@ export default function App() {
 
   useEffect(() => {
     fetchOrders(true);
-    const timer = setInterval(() => fetchOrders(false), POLL_INTERVAL_MS);
+    fetchPackers();
+    const timer = setInterval(() => {
+      fetchOrders(false);
+      fetchPackers();
+    }, POLL_INTERVAL_MS * 2);
     return () => clearInterval(timer);
-  }, [fetchOrders]);
+  }, [fetchOrders, fetchPackers]);
 
   // ============================================================================
-  // 2. SAVE SINGLE ORDER UPDATE WITH COSMOS DB _etag CONFLICT PROTECTION
+  // 2. PACKER SELECTION & 4-DIGIT PIN VERIFICATION LOGIC
+  // ============================================================================
+  const applySelectedPacker = (packer) => {
+    setSelectedPackerId(packer.id);
+    setWorkerName(packer.name);
+    localStorage.setItem(WORKER_ID_STORAGE_KEY, packer.id);
+    localStorage.setItem(WORKER_NAME_STORAGE_KEY, packer.name);
+    setShowPackerDropdown(false);
+    setPinChallengePacker(null);
+    setPinInput('');
+    setPinError('');
+    showToast(`Aktiv packare: ${packer.name}`, 'info');
+  };
+
+  const handleSelectPackerFromDropdown = (packer) => {
+    setShowPackerDropdown(false);
+    if (packer.id === selectedPackerId) return;
+
+    if (packer.pinEnabled && packer.pin) {
+      // Prompt for 4-digit PIN before changing active packer
+      setPinChallengePacker(packer);
+      setPinInput('');
+      setPinError('');
+    } else {
+      applySelectedPacker(packer);
+    }
+  };
+
+  const handleVerifyPinSubmit = (e) => {
+    if (e) e.preventDefault();
+    if (!pinChallengePacker) return;
+
+    if (pinInput.trim() === String(pinChallengePacker.pin).trim()) {
+      applySelectedPacker(pinChallengePacker);
+    } else {
+      // Failed attempt: keep previous selected packer unchanged
+      setPinError(`Fel PIN-kod för ${pinChallengePacker.name}. Tidigare packare (${workerName}) behålls.`);
+      setPinInput('');
+      if (pinInputRef.current) pinInputRef.current.focus();
+    }
+  };
+
+  const handleCancelPinChallenge = () => {
+    // Keep previous selected packer
+    setPinChallengePacker(null);
+    setPinInput('');
+    setPinError('');
+  };
+
+  // ============================================================================
+  // 3. ADMIN PACKER MANAGEMENT HANDLERS
+  // ============================================================================
+  const persistPackersList = async (updatedList, successMsg) => {
+    setSavingPackers(true);
+    try {
+      const res = await fetch('/api/packers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ packers: updatedList }),
+      });
+      if (!res.ok) throw new Error(`Kunde inte spara packarlista (${res.status})`);
+      const saved = await res.json();
+      const finalList = Array.isArray(saved.packers) ? saved.packers : updatedList;
+      setPackers(finalList);
+      if (successMsg) showToast(successMsg, 'success');
+    } catch (err) {
+      console.error('Save packers error:', err);
+      showToast(err.message || 'Fel vid sparande av packare', 'error');
+    } finally {
+      setSavingPackers(false);
+    }
+  };
+
+  const handleAddPacker = async (e) => {
+    e.preventDefault();
+    setAdminFormError('');
+    const cleanName = newPackerName.trim();
+    if (!cleanName) {
+      setAdminFormError('Ange ett namn för packaren.');
+      return;
+    }
+    if (packers.some((p) => p.name.toLowerCase() === cleanName.toLowerCase())) {
+      setAdminFormError('Det finns redan en packare med det namnet.');
+      return;
+    }
+    if (newPackerPinEnabled && !/^\d{4}$/.test(newPackerPin)) {
+      setAdminFormError('PIN-koden måste vara exakt 4 siffror (0–9).');
+      return;
+    }
+
+    const newEntry = {
+      id: `packer_${Date.now()}`,
+      name: cleanName,
+      pinEnabled: newPackerPinEnabled,
+      pin: newPackerPinEnabled ? newPackerPin : '',
+    };
+
+    const updated = [...packers, newEntry];
+    await persistPackersList(updated, `Lade till packare: ${cleanName}`);
+    setNewPackerName('');
+    setNewPackerPinEnabled(false);
+    setNewPackerPin('');
+  };
+
+  const handleRemovePacker = async (packerToRemove) => {
+    if (packers.length <= 1) {
+      showToast('Minst en packare måste finnas kvar i listan.', 'error');
+      return;
+    }
+    const updated = packers.filter((p) => p.id !== packerToRemove.id);
+    await persistPackersList(updated, `Tog bort ${packerToRemove.name}`);
+
+    if (selectedPackerId === packerToRemove.id && updated.length > 0) {
+      applySelectedPacker(updated[0]);
+    }
+  };
+
+  const handleSaveEditedPin = async (packerId) => {
+    if (!/^\d{4}$/.test(editingPinValue)) {
+      showToast('PIN-koden måste vara exakt 4 siffror.', 'error');
+      return;
+    }
+    const updated = packers.map((p) =>
+      p.id === packerId ? { ...p, pinEnabled: true, pin: editingPinValue } : p
+    );
+    setEditingPinId(null);
+    setEditingPinValue('');
+    await persistPackersList(updated, 'PIN-kod uppdaterad');
+  };
+
+  const handleDisablePackerPin = async (packerId) => {
+    const updated = packers.map((p) =>
+      p.id === packerId ? { ...p, pinEnabled: false, pin: '' } : p
+    );
+    setEditingPinId(null);
+    setEditingPinValue('');
+    await persistPackersList(updated, 'PIN-kod borttagen för packaren');
+  };
+
+  // ============================================================================
+  // 4. SAVE SINGLE ORDER UPDATE WITH COSMOS DB _etag CONFLICT PROTECTION
   // ============================================================================
   const saveOrderWithETag = async (updatedOrder) => {
     const previousOrders = orders;
     pendingWritesRef.current += 1;
 
-    // Strip UI-only helper keys before sending to Cosmos DB
     const payload = {
       ...updatedOrder,
       items: (updatedOrder.items || []).map(({ _key, done, ...rest }) => ({
@@ -206,7 +423,6 @@ export default function App() {
       })),
     };
 
-    // Optimistic UI update
     setOrders((prev) =>
       prev.map((o) => (String(o.id) === String(updatedOrder.id) ? updatedOrder : o))
     );
@@ -219,7 +435,6 @@ export default function App() {
       });
 
       if (res.status === 409) {
-        // ETag mismatch: another packer updated this order milliseconds earlier
         setOrders(previousOrders);
         showToast(
           `Konflikt: Order #${updatedOrder.order_number} har precis tagits eller ändrats av en annan packare!`,
@@ -295,6 +510,11 @@ export default function App() {
     if (!activeOrderId) return null;
     return orders.find((o) => String(o.id) === String(activeOrderId)) || null;
   }, [orders, activeOrderId]);
+
+  const activePackerObj = useMemo(
+    () => packers.find((p) => p.id === selectedPackerId) || packers[0] || DEFAULT_PACKERS[0],
+    [packers, selectedPackerId]
+  );
 
   // ============================================================================
   // ORDER ACTION HANDLERS
@@ -635,11 +855,11 @@ export default function App() {
             </div>
           </div>
 
-          {/* Primary Navigation Tabs */}
+          {/* Primary Navigation Tabs: Översikt | Packa | Admin */}
           <nav className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
               onClick={() => setActiveTab('overview')}
-              className={`flex items-center gap-2 px-3.5 sm:px-5 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+              className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
                 activeTab === 'overview'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -654,45 +874,112 @@ export default function App() {
 
             <button
               onClick={() => setActiveTab('worker')}
-              className={`flex items-center gap-2 px-3.5 sm:px-5 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+              className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
                 activeTab === 'worker'
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               <Package className="w-4 h-4" />
-              <span>Packa (Worker)</span>
+              <span>Packa</span>
               {activeOrder && (
                 <span className="px-1.5 py-0.2 text-xs rounded-md bg-indigo-500 text-white font-extrabold">
                   #{String(activeOrder.order_number).replace(/^#/, '')}
                 </span>
               )}
             </button>
+
+            <button
+              onClick={() => setActiveTab('admin')}
+              className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+                activeTab === 'admin'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+              <span>Admin</span>
+            </button>
           </nav>
 
-          {/* Right Controls: Worker Identity & Queue Import */}
+          {/* Right Controls: Active Packer Dropdown Selector & Queue Import */}
           <div className="flex items-center gap-2">
-            <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5">
-              <User className="w-4 h-4 text-slate-500 mr-1.5 shrink-0" />
-              {editingWorker ? (
-                <input
-                  type="text"
-                  defaultValue={workerName}
-                  onBlur={(e) => handleWorkerNameSave(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleWorkerNameSave(e.currentTarget.value);
-                  }}
-                  autoFocus
-                  className="w-24 sm:w-28 text-xs font-bold text-slate-900 bg-white border border-indigo-400 rounded px-1.5 py-0.5 outline-none"
-                />
-              ) : (
-                <button
-                  onClick={() => setEditingWorker(true)}
-                  title="Klicka för att byta namn på packare"
-                  className="text-xs font-bold text-slate-800 hover:text-indigo-600 cursor-pointer truncate max-w-[90px] sm:max-w-[120px]"
-                >
-                  {workerName}
-                </button>
+            {/* Packer Dropdown Button */}
+            <div className="relative" ref={dropdownRef}>
+              <button
+                type="button"
+                onClick={() => setShowPackerDropdown((prev) => !prev)}
+                title="Klicka för att byta aktiv packare"
+                className="flex items-center gap-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer transition-colors"
+              >
+                <User className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span className="truncate max-w-[100px] sm:max-w-[130px]">{workerName}</span>
+                {activePackerObj?.pinEnabled && (
+                  <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+                )}
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              </button>
+
+              {showPackerDropdown && (
+                <div className="absolute right-0 mt-2 w-64 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
+                  <div className="px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-400 border-b border-slate-100">
+                    Välj aktiv packare
+                  </div>
+
+                  <div className="max-h-64 overflow-y-auto py-1">
+                    {packers.map((packer) => {
+                      const isCurrent = packer.id === selectedPackerId;
+                      return (
+                        <button
+                          key={packer.id}
+                          type="button"
+                          onClick={() => handleSelectPackerFromDropdown(packer)}
+                          className={`w-full px-3.5 py-2.5 text-left text-sm flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isCurrent
+                              ? 'bg-indigo-50 text-indigo-900 font-extrabold'
+                              : 'text-slate-700 hover:bg-slate-50 font-semibold'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <User
+                              className={`w-4 h-4 shrink-0 ${
+                                isCurrent ? 'text-indigo-600' : 'text-slate-400'
+                              }`}
+                            />
+                            <span className="truncate">{packer.name}</span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {packer.pinEnabled && (
+                              <span
+                                title="Kräver 4-siffrig PIN-kod"
+                                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold"
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                PIN
+                              </span>
+                            )}
+                            {isCurrent && <Check className="w-4 h-4 text-indigo-600" />}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="border-t border-slate-100 pt-1 px-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowPackerDropdown(false);
+                        setActiveTab('admin');
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      Hantera packare i Admin...
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 
@@ -888,7 +1175,7 @@ export default function App() {
       )}
 
       {/* ========================================================================
-          TAB 2: WORKER (ACTIVE PACKING STATION - TWO LISTS: TO HANDLE & DONE)
+          TAB 2: WORKER (ACTIVE PACKING STATION)
       ======================================================================== */}
       {activeTab === 'worker' && (
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">
@@ -1098,7 +1385,7 @@ export default function App() {
                           }`}
                         >
                           <CheckCircle2 className="w-5 h-5" />
-                          <span>Order Done</span>
+                          <span>Order klar</span>
                         </button>
                       </div>
                     </div>
@@ -1163,13 +1450,13 @@ export default function App() {
 
                   {/* TWO-COLUMN PICKING WORKSPACE */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-                    {/* LEFT LIST: TO HANDLE */}
+                    {/* LEFT LIST: ATT PLOCKA */}
                     <section className="bg-white rounded-2xl border-2 border-slate-200 p-4 sm:p-5 shadow-xs">
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
                           <ClipboardList className="w-5 h-5 text-amber-600" />
                           <h3 className="text-base font-extrabold text-slate-900">
-                            Att plocka (To Handle)
+                            Att plocka
                           </h3>
                         </div>
                         <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-100 text-amber-900">
@@ -1184,14 +1471,14 @@ export default function App() {
                             Alla artiklar är plockade!
                           </div>
                           <p className="text-xs text-emerald-700 mt-1 mb-4">
-                            Klicka på <strong>Order Done</strong> för att skicka ordern till Klara.
+                            Klicka på <strong>Order klar</strong> för att skicka ordern till Klara.
                           </p>
                           <button
                             onClick={() => handleCompleteOrder(activeOrder, false)}
                             className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-sm cursor-pointer"
                           >
                             <CheckCircle2 className="w-5 h-5" />
-                            Order Done
+                            Order klar
                           </button>
                         </div>
                       ) : (
@@ -1216,7 +1503,7 @@ export default function App() {
 
                                 <div className="min-w-0">
                                   <div className="text-xs font-mono font-bold text-slate-500">
-                                    SKU: {item.sku}
+                                    Art.nr: {item.sku}
                                   </div>
                                   <div className="text-base font-extrabold text-slate-900 leading-snug mt-0.5">
                                     {item.product_name}
@@ -1236,13 +1523,13 @@ export default function App() {
                       )}
                     </section>
 
-                    {/* RIGHT LIST: DONE */}
+                    {/* RIGHT LIST: PLOCKADE */}
                     <section className="bg-white rounded-2xl border-2 border-emerald-200/80 p-4 sm:p-5 shadow-xs">
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
                           <ShieldCheck className="w-5 h-5 text-emerald-600" />
                           <h3 className="text-base font-extrabold text-slate-900">
-                            Plockade (Done)
+                            Plockade
                           </h3>
                         </div>
                         <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-900">
@@ -1317,6 +1604,303 @@ export default function App() {
       )}
 
       {/* ========================================================================
+          TAB 3: ADMIN (MANAGE PACKERS & OPTIONAL 4-DIGIT PIN CODES)
+      ======================================================================== */}
+      {activeTab === 'admin' && (
+        <main className="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+          {/* Add New Packer Card */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
+            <div className="mb-4">
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Administrera packare
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Lägg till eller ta bort packare som visas i väljaren uppe till höger på alla datorer. Aktivera en valfri 4-siffrig PIN-kod om packaren ska verifiera sig vid byte.
+              </p>
+            </div>
+
+            <form onSubmit={handleAddPacker} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-extrabold text-slate-700 mb-1">
+                    Namn på packare
+                  </label>
+                  <input
+                    type="text"
+                    value={newPackerName}
+                    onChange={(e) => setNewPackerName(e.target.value)}
+                    placeholder="t.ex. Marcus, Sara, Packare 2"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold text-slate-900 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-extrabold text-slate-700">
+                      4-siffrig PIN-kod (valfritt)
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={newPackerPinEnabled}
+                        onChange={(e) => {
+                          setNewPackerPinEnabled(e.target.checked);
+                          if (!e.target.checked) setNewPackerPin('');
+                        }}
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      Kräv PIN
+                    </label>
+                  </div>
+
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    disabled={!newPackerPinEnabled}
+                    value={newPackerPin}
+                    onChange={(e) =>
+                      setNewPackerPin(e.target.value.replace(/\D/g, '').slice(0, 4))
+                    }
+                    placeholder={newPackerPinEnabled ? '•••• (4 siffror)' : 'Ingen PIN aktiverad'}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-mono font-bold tracking-widest text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              {adminFormError && (
+                <div className="text-xs font-bold text-red-600 flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{adminFormError}</span>
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingPackers}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold shadow-xs cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{savingPackers ? 'Sparar...' : 'Lägg till packare'}</span>
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* Existing Packers List */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-extrabold text-slate-900">
+                Registrerade packare ({packers.length})
+              </h3>
+              <span className="text-xs font-semibold text-slate-400">
+                Synkas automatiskt till alla stationer
+              </span>
+            </div>
+
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+              {packers.map((packer) => {
+                const isSelected = packer.id === selectedPackerId;
+                const isEditingThisPin = editingPinId === packer.id;
+
+                return (
+                  <div
+                    key={packer.id}
+                    className="p-4 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center font-extrabold text-xs ${
+                          isSelected
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <User className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-extrabold text-slate-900">
+                            {packer.name}
+                          </span>
+                          {isSelected && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-indigo-100 text-indigo-800">
+                              Aktiv på denna dator
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
+                          {packer.pinEnabled ? (
+                            <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+                              <Lock className="w-3 h-3" />
+                              PIN-kod aktiverad (••••)
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-slate-400">
+                              <Unlock className="w-3 h-3" />
+                              Ingen PIN-kod
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Right Side Actions: Edit/Toggle PIN & Delete */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isEditingThisPin ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={4}
+                            value={editingPinValue}
+                            onChange={(e) =>
+                              setEditingPinValue(e.target.value.replace(/\D/g, '').slice(0, 4))
+                            }
+                            placeholder="4 siffror"
+                            autoFocus
+                            className="w-24 px-2.5 py-1.5 rounded-lg border border-indigo-400 font-mono text-xs font-bold tracking-widest text-slate-900 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveEditedPin(packer.id)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Spara
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPinId(null);
+                              setEditingPinValue('');
+                            }}
+                            className="px-2 py-1.5 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 cursor-pointer"
+                          >
+                            Avbryt
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPinId(packer.id);
+                              setEditingPinValue('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+                          >
+                            <KeyRound className="w-3.5 h-3.5 text-slate-500" />
+                            <span>{packer.pinEnabled ? 'Byt PIN' : 'Lägg till PIN'}</span>
+                          </button>
+
+                          {packer.pinEnabled && (
+                            <button
+                              type="button"
+                              onClick={() => handleDisablePackerPin(packer.id)}
+                              className="px-2.5 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-800 cursor-pointer"
+                            >
+                              Ta bort PIN
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePacker(packer)}
+                            disabled={packers.length <= 1}
+                            title={
+                              packers.length <= 1
+                                ? 'Minst en packare måste finnas kvar'
+                                : `Ta bort ${packer.name}`
+                            }
+                            className="p-1.5 rounded-lg border border-slate-200 hover:bg-red-50 hover:border-red-200 text-slate-500 hover:text-red-600 disabled:opacity-30 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        </main>
+      )}
+
+      {/* ========================================================================
+          MODAL: 4-DIGIT PIN VERIFICATION ON PACKER SWITCH
+      ======================================================================== */}
+      {pinChallengePacker && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-sm w-full p-6 shadow-xl">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Ange PIN-kod
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelPinChallenge}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 mb-4 leading-relaxed">
+              Skriv in den 4-siffriga PIN-koden för{' '}
+              <strong className="text-slate-900">{pinChallengePacker.name}</strong> för att byta aktiv packare.
+            </p>
+
+            <form onSubmit={handleVerifyPinSubmit} className="space-y-4">
+              <input
+                ref={pinInputRef}
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                value={pinInput}
+                onChange={(e) => {
+                  setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                  if (pinError) setPinError('');
+                }}
+                placeholder="••••"
+                className="w-full text-center text-2xl font-mono font-black tracking-[0.5em] py-3 rounded-xl border-2 border-slate-300 focus:border-indigo-600 outline-none text-slate-900"
+              />
+
+              {pinError && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-bold text-red-700 flex items-start gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{pinError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCancelPinChallenge}
+                  className="px-4 py-2 rounded-lg border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  Avbryt
+                </button>
+                <button
+                  type="submit"
+                  disabled={pinInput.length !== 4}
+                  className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer disabled:opacity-40"
+                >
+                  Bekräfta PIN
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================
           MODAL: IMPORT JSON FROM warehouse.packing_queue
       ======================================================================== */}
       {showImportModal && (
@@ -1338,7 +1922,7 @@ export default function App() {
               <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">
                 warehouse.packing_queue
               </code>
-              . Raderna grupperas automatiskt per order och laddas upp till Azure Cosmos DB (befintliga ordrar skrivs inte över).
+              . Raderna grupperas automatiskt per order och laddas upp till Azure Cosmos DB.
             </p>
             <textarea
               rows={7}
