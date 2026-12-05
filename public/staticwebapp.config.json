@@ -1,11 +1,11 @@
-﻿{
+{
   "auth": {
     "identityProviders": {
       "azureActiveDirectory": {
         "registration": {
           "openIdIssuer": "https://login.microsoftonline.com/<YOUR_TENANT_ID>/v2.0",
-          "clientIdSettingName": "77be1549-3bbd-4239-a388-649d8a28b0b7",
-          "clientSecretSettingName": "5bce5203-b4fe-4929-a2ee-4db27d56c872"
+          "clientIdSettingName": "AAD_CLIENT_ID",
+          "clientSecretSettingName": "AAD_CLIENT_SECRET"
         }
       }
     }
