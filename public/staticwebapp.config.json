@@ -5,6 +5,10 @@
       "allowedRoles": ["anonymous"]
     },
     {
+      "route": "/api/*",
+      "allowedRoles": ["packer"]
+    },
+    {
       "route": "/*",
       "allowedRoles": ["packer"]
     }
