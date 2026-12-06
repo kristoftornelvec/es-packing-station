@@ -278,17 +278,24 @@ export default function App() {
       const data = await res.json();
 
       if (pendingWritesRef.current === 0 || isInitial) {
-        const normalized = (Array.isArray(data) ? data : []).map((doc) => ({
-          ...doc,
-          id: String(doc.id ?? doc.order_id),
-          assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
-          items: (doc.items || []).map((it, idx) => ({
-            ...it,
-            _key: it.line_uid || it.id || `${doc.id}_${it.sku || idx}_${idx}`,
-            picked: Boolean(it.picked ?? it.done ?? false),
-            actual_weight_kg: it.actual_weight_kg ?? null,
-          })),
-        }));
+	const normalized = (Array.isArray(data) ? data : [])
+	.filter((doc) => doc && typeof doc === 'object' && (doc.id || doc.order_id))
+	.map((doc) => ({
+		...doc,
+		id: String(doc.id ?? doc.order_id),
+		assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
+		customer_note: String(
+		doc.customer_note || doc.customer_message || doc.order_note || doc.note || ''
+		).trim(),
+		items: (doc.items || [])
+		.filter(Boolean)
+		.map((it, idx) => ({
+			...it,
+			_key: it.line_uid || it.id || `${doc.id}_${it.sku || idx}_${idx}`,
+			picked: Boolean(it.picked ?? it.done ?? false),
+			actual_weight_kg: it.actual_weight_kg ?? null,
+		})),
+	}));
         setOrders(normalized);
       }
 
@@ -493,6 +500,10 @@ export default function App() {
       }
 
       const savedDoc = await res.json();
+	  if (!savedDoc || typeof savedDoc !== 'object') {
+		await fetchOrders(true);
+		return updatedOrder;
+	  }
       const normalizedSaved = {
         ...savedDoc,
         id: String(savedDoc.id ?? savedDoc.order_id),
@@ -847,6 +858,7 @@ export default function App() {
   // SUB-COMPONENTS FOR CLARITY & SPEED
   // ============================================================================
   const renderOrderCard = (order) => {
+	  if (!order) return null;
     const totalQty = (order.items || []).reduce(
       (acc, it) => acc + (Number(it.quantity_to_pack) || 1),
       0

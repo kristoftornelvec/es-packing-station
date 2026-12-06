@@ -28,7 +28,7 @@ app.http("getOrders", {
       const container = getContainer();
       const { resources } = await container.items
         .query(
-          "SELECT * FROM c WHERE NOT IS_DEFINED(c.doc_type) OR c.doc_type != 'config' ORDER BY c.order_created_utc ASC"
+          "SELECT * FROM c WHERE c.id != 'packers_config' AND (NOT IS_DEFINED(c.doc_type) OR c.doc_type != 'config') ORDER BY c.order_created_utc ASC"
         )
         .fetchAll();
       return { status: 200, jsonBody: resources };
