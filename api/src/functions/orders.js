@@ -18,28 +18,36 @@ function getUserRoles(request) {
   }
 }
 
-function extractLabelMetadata(meta, existingDoc) {
+function extractLabelMetadata(meta, existingDoc, orderDoc) {
+  const trackingMeta = meta.find(
+    (m) =>
+      typeof m.value === "string" &&
+      /^(tracking_number|_tracking_number|parcel_id|shipment_id)$/i.test(m.key)
+  );
+  const trackingNumber = trackingMeta ? trackingMeta.value : existingDoc.tracking_number || null;
+
+  const trackingUrlMeta = meta.find(
+    (m) => typeof m.value === "string" && /^tracking_url$/i.test(m.key)
+  );
+
+  // Look only for an actual PDF label URL (exclude customer tracking pages like hamta.dhl.com)
   const labelUrlMeta = meta.find(
     (m) =>
       typeof m.value === "string" &&
       (m.value.startsWith("http://") || m.value.startsWith("https://")) &&
-      /label|pdf|unifaun|nshift|shipmondo|dhl|waybill|shipment/i.test(`${m.key} ${m.value}`)
+      !/hamta\.dhl\.com|tracking_url/i.test(`${m.key} ${m.value}`) &&
+      /\.pdf|label|waybill|unifaun|nshift|shipmondo/i.test(`${m.key} ${m.value}`)
   );
 
   const labelBase64Meta = meta.find(
     (m) => typeof m.value === "string" && m.value.startsWith("JVBERi0")
   );
 
-  const trackingMeta = meta.find(
-    (m) =>
-      typeof m.value === "string" &&
-      /tracking_number|parcel_id|shipment_id|waybill/i.test(m.key)
-  );
-
   return {
     label_url: labelUrlMeta ? labelUrlMeta.value : existingDoc.label_url || null,
     label_base64: labelBase64Meta ? labelBase64Meta.value : existingDoc.label_base64 || null,
-    tracking_number: trackingMeta ? trackingMeta.value : existingDoc.tracking_number || null,
+    tracking_number: trackingNumber,
+    tracking_url: trackingUrlMeta ? trackingUrlMeta.value : existingDoc.tracking_url || null,
     wc_meta_keys: meta.map((m) => m.key),
   };
 }
