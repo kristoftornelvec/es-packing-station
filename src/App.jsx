@@ -26,6 +26,8 @@ import {
   Trash2,
   Settings,
   KeyRound,
+  Scale,
+  Split,
 } from 'lucide-react';
 
 const WORKER_ID_STORAGE_KEY = 'es_packing_selected_packer_id';
@@ -93,6 +95,8 @@ function groupFlatQueueRowsToOrders(rows) {
           product_name: String(it.product_name || 'Okänd produkt'),
           quantity_to_pack: Number(it.quantity_to_pack || 1),
           picked: Boolean(it.picked ?? it.done ?? false),
+          actual_weight_kg: it.actual_weight_kg ?? null,
+          requires_weight: Boolean(it.requires_weight ?? false),
         });
       });
     } else if (row.product_name || row.sku) {
@@ -101,6 +105,8 @@ function groupFlatQueueRowsToOrders(rows) {
         product_name: String(row.product_name || 'Okänd produkt'),
         quantity_to_pack: Number(row.quantity_to_pack || 1),
         picked: false,
+        actual_weight_kg: row.actual_weight_kg ?? null,
+        requires_weight: Boolean(row.requires_weight ?? false),
       });
     }
   });
@@ -118,18 +124,8 @@ export default function App() {
   const [syncError, setSyncError] = useState(null);
   const [lastSyncTime, setLastSyncTime] = useState(null);
 
-  // Check if user is Packadmin	
+  // Role State (packadmin vs packer)
   const [isPackAdmin, setIsPackAdmin] = useState(false);
-
-	useEffect(() => {
-	fetch('/.auth/me', { cache: 'no-store' })
-    .then((res) => (res.ok ? res.json() : null))
-    .then((data) => {
-      const roles = data?.clientPrincipal?.userRoles || [];
-      setIsPackAdmin(roles.includes('packadmin'));
-    })
-    .catch(() => setIsPackAdmin(false));
-}, []);
 
   // Navigation State ('overview' | 'worker' | 'admin')
   const [activeTab, setActiveTab] = useState('overview');
@@ -151,6 +147,19 @@ export default function App() {
   const [pinError, setPinError] = useState('');
   const dropdownRef = useRef(null);
   const pinInputRef = useRef(null);
+
+  // Inline Address Edit State (for Active Order)
+  const [isEditingAddress, setIsEditingAddress] = useState(false);
+  const [addressDraft, setAddressDraft] = useState({
+    shipping_address_1: '',
+    shipping_postcode: '',
+    shipping_city: '',
+    shipping_country: 'SE',
+  });
+
+  // Inline Item Weight Editing State (keyed by item._key)
+  const [weightDrafts, setWeightDrafts] = useState({});
+  const [activeWeightKey, setActiveWeightKey] = useState(null);
 
   // Admin Tab Form State
   const [newPackerName, setNewPackerName] = useState('');
@@ -185,6 +194,24 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toast]);
 
+  // Check Entra ID roles for packadmin visibility
+  useEffect(() => {
+    fetch('/.auth/me', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const roles = data?.clientPrincipal?.userRoles || [];
+        setIsPackAdmin(roles.includes('packadmin'));
+      })
+      .catch(() => setIsPackAdmin(false));
+  }, []);
+
+  // Reset inline address/weight edit states when switching orders
+  useEffect(() => {
+    setIsEditingAddress(false);
+    setActiveWeightKey(null);
+    setWeightDrafts({});
+  }, [activeOrderId]);
+
   // Close packer dropdown when clicking outside
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -212,12 +239,12 @@ export default function App() {
       if (res.status === 401 || res.status === 403) return;
       if (!res.ok) return;
       const data = await res.json();
-      const list = Array.isArray(data.packers) && data.packers.length > 0
-        ? data.packers
-        : DEFAULT_PACKERS;
+      const list =
+        Array.isArray(data.packers) && data.packers.length > 0
+          ? data.packers
+          : DEFAULT_PACKERS;
       setPackers(list);
 
-      // Keep active packer name synced if renamed or fallback to first available
       setSelectedPackerId((currentId) => {
         const match = list.find((p) => p.id === currentId);
         if (match) {
@@ -254,8 +281,9 @@ export default function App() {
           assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
           items: (doc.items || []).map((it, idx) => ({
             ...it,
-            _key: it.id || `${doc.id}_${it.sku || idx}_${idx}`,
+            _key: it.line_uid || it.id || `${doc.id}_${it.sku || idx}_${idx}`,
             picked: Boolean(it.picked ?? it.done ?? false),
+            actual_weight_kg: it.actual_weight_kg ?? null,
           })),
         }));
         setOrders(normalized);
@@ -301,7 +329,6 @@ export default function App() {
     if (packer.id === selectedPackerId) return;
 
     if (packer.pinEnabled && packer.pin) {
-      // Prompt for 4-digit PIN before changing active packer
       setPinChallengePacker(packer);
       setPinInput('');
       setPinError('');
@@ -317,15 +344,15 @@ export default function App() {
     if (pinInput.trim() === String(pinChallengePacker.pin).trim()) {
       applySelectedPacker(pinChallengePacker);
     } else {
-      // Failed attempt: keep previous selected packer unchanged
-      setPinError(`Fel PIN-kod för ${pinChallengePacker.name}. Tidigare packare (${workerName}) behålls.`);
+      setPinError(
+        `Fel PIN-kod för ${pinChallengePacker.name}. Tidigare packare (${workerName}) behålls.`
+      );
       setPinInput('');
       if (pinInputRef.current) pinInputRef.current.focus();
     }
   };
 
   const handleCancelPinChallenge = () => {
-    // Keep previous selected packer
     setPinChallengePacker(null);
     setPinInput('');
     setPinError('');
@@ -432,6 +459,7 @@ export default function App() {
       ...updatedOrder,
       items: (updatedOrder.items || []).map(({ _key, done, ...rest }) => ({
         ...rest,
+        line_uid: rest.line_uid || _key,
         picked: Boolean(rest.picked ?? done ?? false),
       })),
     };
@@ -468,8 +496,9 @@ export default function App() {
         assigned_to: savedDoc.assigned_to ?? savedDoc.claimedBy ?? '',
         items: (savedDoc.items || []).map((it, idx) => ({
           ...it,
-          _key: it.id || `${savedDoc.id}_${it.sku || idx}_${idx}`,
+          _key: it.line_uid || it.id || `${savedDoc.id}_${it.sku || idx}_${idx}`,
           picked: Boolean(it.picked ?? it.done ?? false),
+          actual_weight_kg: it.actual_weight_kg ?? null,
         })),
       };
 
@@ -486,6 +515,126 @@ export default function App() {
       return false;
     } finally {
       pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+    }
+  };
+
+  // ============================================================================
+  // 5. ADDRESS UNLOCK & MANUAL WEIGHT / SPLIT ROW HANDLERS
+  // ============================================================================
+  const handleStartEditAddress = (order) => {
+    setAddressDraft({
+      shipping_address_1: order.shipping_address_1 || '',
+      shipping_postcode: order.shipping_postcode || '',
+      shipping_city: order.shipping_city || '',
+      shipping_country: order.shipping_country || 'SE',
+    });
+    setIsEditingAddress(true);
+  };
+
+  const handleSaveAddress = async (order) => {
+    const updated = {
+      ...order,
+      shipping_address_1: addressDraft.shipping_address_1.trim(),
+      shipping_postcode: addressDraft.shipping_postcode.trim(),
+      shipping_city: addressDraft.shipping_city.trim(),
+      shipping_country: (addressDraft.shipping_country || 'SE').trim().toUpperCase(),
+      address_modified_by: workerName.trim() || 'Packare 1',
+      address_modified_at_utc: new Date().toISOString(),
+    };
+
+    const ok = await saveOrderWithETag(updated);
+    if (ok) {
+      setIsEditingAddress(false);
+      showToast('Leveransadress uppdaterad', 'success');
+    }
+  };
+
+  // Splits 1 unit onto a separate line if quantity_to_pack > 1, and opens weight input
+  const handleOpenItemWeight = async (order, itemIndex) => {
+    const targetItem = order.items[itemIndex];
+    if (!targetItem) return;
+
+    const qty = Number(targetItem.quantity_to_pack) || 1;
+
+    if (qty > 1) {
+      const splitUid = `${order.id}_split_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+      const remainingItem = {
+        ...targetItem,
+        quantity_to_pack: qty - 1,
+      };
+      const singleWeighedItem = {
+        ...targetItem,
+        _key: splitUid,
+        line_uid: splitUid,
+        quantity_to_pack: 1,
+        requires_weight: true,
+        actual_weight_kg: null,
+        picked: false,
+      };
+
+      const nextItems = [...order.items];
+      // Place the newly separated 1x weighted item right below the remaining row
+      nextItems.splice(itemIndex, 1, remainingItem, singleWeighedItem);
+
+      const updatedOrder = {
+        ...order,
+        items: nextItems,
+        status: order.status === 'to_pack' ? 'packing' : order.status,
+        assigned_to: order.assigned_to || workerName.trim() || 'Packare 1',
+      };
+
+      setActiveWeightKey(splitUid);
+      setWeightDrafts((prev) => ({ ...prev, [splitUid]: '' }));
+      await saveOrderWithETag(updatedOrder);
+      showToast(`Delade ut 1x ${targetItem.product_name} för individuell vägning`, 'info');
+    } else {
+      // Single item (qty === 1): open inline weight input directly on this line
+      setActiveWeightKey(targetItem._key);
+      setWeightDrafts((prev) => ({
+        ...prev,
+        [targetItem._key]:
+          targetItem.actual_weight_kg !== null && targetItem.actual_weight_kg !== undefined
+            ? String(targetItem.actual_weight_kg)
+            : '',
+      }));
+    }
+  };
+
+  const handleSaveItemWeight = async (order, itemIndex, itemKey) => {
+    const rawStr = String(weightDrafts[itemKey] ?? '').trim().replace(',', '.');
+    if (!rawStr) {
+      // Clear weight if saved empty
+      const nextItems = order.items.map((it, idx) =>
+        idx === itemIndex ? { ...it, actual_weight_kg: null, requires_weight: false } : it
+      );
+      setActiveWeightKey(null);
+      await saveOrderWithETag({ ...order, items: nextItems });
+      return;
+    }
+
+    const parsedWeight = parseFloat(rawStr);
+    if (Number.isNaN(parsedWeight) || parsedWeight <= 0) {
+      showToast('Ange en giltig vikt i kg (t.ex. 1.25)', 'error');
+      return;
+    }
+
+    const roundedWeight = Math.round(parsedWeight * 1000) / 1000;
+    const nextItems = order.items.map((it, idx) =>
+      idx === itemIndex
+        ? { ...it, actual_weight_kg: roundedWeight, requires_weight: true }
+        : it
+    );
+
+    setActiveWeightKey(null);
+    const ok = await saveOrderWithETag({
+      ...order,
+      items: nextItems,
+      status: order.status === 'to_pack' ? 'packing' : order.status,
+      assigned_to: order.assigned_to || workerName.trim() || 'Packare 1',
+    });
+
+    if (ok) {
+      showToast(`Vikt sparad: ${roundedWeight} kg`, 'success');
     }
   };
 
@@ -576,8 +725,16 @@ export default function App() {
 
   const handleToggleItemDone = async (order, itemIndex, targetPickedState) => {
     if (!order) return;
-    const updatedItems = (order.items || []).map((item, idx) =>
-      idx === itemIndex ? { ...item, picked: targetPickedState } : item
+    const item = order.items[itemIndex];
+    // Prevent marking a weight-required item as picked before its weight is filled in
+    if (targetPickedState && item?.requires_weight && !item?.actual_weight_kg) {
+      setActiveWeightKey(item._key);
+      showToast('Fyll i vikten (kg) på raden innan du bockar av den', 'error');
+      return;
+    }
+
+    const updatedItems = (order.items || []).map((it, idx) =>
+      idx === itemIndex ? { ...it, picked: targetPickedState } : it
     );
 
     const updated = {
@@ -598,10 +755,16 @@ export default function App() {
       ? (order.items || []).map((it) => ({ ...it, picked: true }))
       : order.items || [];
 
+    const totalWeighedKg = finalizedItems.reduce(
+      (sum, it) => sum + (Number(it.actual_weight_kg) || 0),
+      0
+    );
+
     const updated = {
       ...order,
       status: 'done',
       items: finalizedItems,
+      total_weighed_kg: totalWeighedKg > 0 ? Math.round(totalWeighedKg * 1000) / 1000 : null,
       completed_by: cleanWorker,
       completed_at_utc: new Date().toISOString(),
     };
@@ -611,7 +774,9 @@ export default function App() {
       setConfirmEarlyComplete(false);
       showToast(`Order #${order.order_number} markerad som KLAR!`, 'success');
 
-      const nextOrder = orders.find((o) => String(o.id) !== String(order.id) && o.status === 'to_pack');
+      const nextOrder = orders.find(
+        (o) => String(o.id) !== String(order.id) && o.status === 'to_pack'
+      );
       setActiveOrderId(null);
       if (!nextOrder) {
         setActiveTab('overview');
@@ -679,7 +844,10 @@ export default function App() {
   // SUB-COMPONENTS FOR CLARITY & SPEED
   // ============================================================================
   const renderOrderCard = (order) => {
-    const totalQty = (order.items || []).reduce((acc, it) => acc + (Number(it.quantity_to_pack) || 1), 0);
+    const totalQty = (order.items || []).reduce(
+      (acc, it) => acc + (Number(it.quantity_to_pack) || 1),
+      0
+    );
     const doneQty = (order.items || [])
       .filter((it) => it.picked)
       .reduce((acc, it) => acc + (Number(it.quantity_to_pack) || 1), 0);
@@ -747,13 +915,14 @@ export default function App() {
 
           <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">
             {(order.items || []).slice(0, 3).map((item) => (
-              <div key={item._key} className="flex items-center justify-between text-xs">
+              <div key={item._key} className="flex items-center justify-between text-xs gap-2">
                 <span
-                  className={`truncate pr-2 ${
+                  className={`truncate ${
                     item.picked ? 'line-through text-slate-400' : 'text-slate-700 font-medium'
                   }`}
                 >
                   {item.product_name}
+                  {item.actual_weight_kg ? ` (${item.actual_weight_kg} kg)` : ''}
                 </span>
                 <span
                   className={`shrink-0 font-bold px-1.5 py-0.2 rounded ${
@@ -868,7 +1037,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Primary Navigation Tabs: Översikt | Packa | Admin */}
+          {/* Primary Navigation Tabs: Översikt | Packa | Admin (packadmin only) */}
           <nav className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
               onClick={() => setActiveTab('overview')}
@@ -902,24 +1071,23 @@ export default function App() {
               )}
             </button>
 
-			{isPackAdmin && (
-				<button
-				onClick={() => setActiveTab('admin')}
-				className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
-					activeTab === 'admin'
-					? 'bg-white text-slate-900 shadow-xs'
-					: 'text-slate-600 hover:text-slate-900'
-				}`}
-				>
-				<Settings className="w-4 h-4" />
-				<span>Admin</span>
-				</button>
-			)}
+            {isPackAdmin && (
+              <button
+                onClick={() => setActiveTab('admin')}
+                className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+                  activeTab === 'admin'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Settings className="w-4 h-4" />
+                <span>Admin</span>
+              </button>
+            )}
           </nav>
 
           {/* Right Controls: Active Packer Dropdown Selector & Queue Import */}
           <div className="flex items-center gap-2">
-            {/* Packer Dropdown Button */}
             <div className="relative" ref={dropdownRef}>
               <button
                 type="button"
@@ -980,21 +1148,22 @@ export default function App() {
                       );
                     })}
                   </div>
-				{isPackAdmin && (
-					<div className="border-t border-slate-100 pt-1 px-2">
-						<button
-						type="button"
-						onClick={() => {
-							setShowPackerDropdown(false);
-							setActiveTab('admin');
-						}}
-						className="w-full px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
-						>
-						<Settings className="w-3.5 h-3.5" />
-						Hantera packare i Admin...
-						</button>
-				  )}
-                  </div>
+
+                  {isPackAdmin && (
+                    <div className="border-t border-slate-100 pt-1 px-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowPackerDropdown(false);
+                          setActiveTab('admin');
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        Hantera packare i Admin...
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1337,8 +1506,8 @@ export default function App() {
               return (
                 <div className="space-y-5">
                   <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs">
-                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                      <div className="space-y-1.5">
+                    <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                      <div className="space-y-2 flex-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2.5">
                           <button
                             onClick={() => setActiveOrderId(null)}
@@ -1358,15 +1527,99 @@ export default function App() {
                           </span>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm text-slate-700 pt-1">
+                        {/* Recipient + Address Row with Unlock Button */}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 pt-1">
                           <span className="font-bold text-slate-900">
                             {activeOrder.recipient_name}
                           </span>
-                          <span className="inline-flex items-center gap-1 text-slate-600">
-                            <MapPin className="w-4 h-4 text-slate-400" />
-                            {activeOrder.shipping_address_1}, {activeOrder.shipping_postcode}{' '}
-                            {activeOrder.shipping_city} ({activeOrder.shipping_country})
-                          </span>
+
+                          {!isEditingAddress ? (
+                            <div className="inline-flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1">
+                              <MapPin className="w-4 h-4 text-slate-400 shrink-0" />
+                              <span className="text-slate-700 font-medium">
+                                {activeOrder.shipping_address_1}, {activeOrder.shipping_postcode}{' '}
+                                {activeOrder.shipping_city} ({activeOrder.shipping_country})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditAddress(activeOrder)}
+                                title="Lås upp och ändra leveransadress"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white hover:bg-amber-50 border border-slate-300 hover:border-amber-400 text-xs font-bold text-slate-700 hover:text-amber-900 transition-colors cursor-pointer"
+                              >
+                                <Unlock className="w-3 h-3" />
+                                <span>Lås upp</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2 bg-amber-50/80 border border-amber-300 rounded-xl p-2 w-full lg:w-auto">
+                              <MapPin className="w-4 h-4 text-amber-600 shrink-0" />
+                              <input
+                                type="text"
+                                value={addressDraft.shipping_address_1}
+                                onChange={(e) =>
+                                  setAddressDraft((d) => ({
+                                    ...d,
+                                    shipping_address_1: e.target.value,
+                                  }))
+                                }
+                                placeholder="Gatuadress"
+                                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-900 w-48 focus:outline-none focus:border-indigo-500"
+                              />
+                              <input
+                                type="text"
+                                value={addressDraft.shipping_postcode}
+                                onChange={(e) =>
+                                  setAddressDraft((d) => ({
+                                    ...d,
+                                    shipping_postcode: e.target.value,
+                                  }))
+                                }
+                                placeholder="Postnr"
+                                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-900 w-24 focus:outline-none focus:border-indigo-500"
+                              />
+                              <input
+                                type="text"
+                                value={addressDraft.shipping_city}
+                                onChange={(e) =>
+                                  setAddressDraft((d) => ({
+                                    ...d,
+                                    shipping_city: e.target.value,
+                                  }))
+                                }
+                                placeholder="Ort"
+                                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-xs font-semibold text-slate-900 w-32 focus:outline-none focus:border-indigo-500"
+                              />
+                              <input
+                                type="text"
+                                maxLength={2}
+                                value={addressDraft.shipping_country}
+                                onChange={(e) =>
+                                  setAddressDraft((d) => ({
+                                    ...d,
+                                    shipping_country: e.target.value.toUpperCase(),
+                                  }))
+                                }
+                                placeholder="Land"
+                                className="px-2 py-1 rounded-lg border border-amber-300 bg-white text-xs font-bold text-slate-900 w-12 text-center uppercase focus:outline-none focus:border-indigo-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveAddress(activeOrder)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                Spara
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setIsEditingAddress(false)}
+                                className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                              >
+                                Avbryt
+                              </button>
+                            </div>
+                          )}
+
                           {activeOrder.recipient_phone && (
                             <span className="inline-flex items-center gap-1 text-slate-600">
                               <Phone className="w-4 h-4 text-slate-400" />
@@ -1376,7 +1629,7 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                         {activeOrder.status !== 'done' && (
                           <button
                             onClick={() => handleReleaseOrder(activeOrder)}
@@ -1443,8 +1696,9 @@ export default function App() {
                       <div className="flex items-center gap-2.5 text-sm text-amber-950">
                         <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
                         <span>
-                          Det finns fortfarande <strong>{toHandleItems.length} oplockade rader</strong> i
-                          &quot;Att plocka&quot;. Vill du markera hela ordern som klar ändå?
+                          Det finns fortfarande{' '}
+                          <strong>{toHandleItems.length} oplockade rader</strong> i &quot;Att
+                          plocka&quot;. Vill du markera hela ordern som klar ändå?
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1471,9 +1725,7 @@ export default function App() {
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
                           <ClipboardList className="w-5 h-5 text-amber-600" />
-                          <h3 className="text-base font-extrabold text-slate-900">
-                            Att plocka
-                          </h3>
+                          <h3 className="text-base font-extrabold text-slate-900">Att plocka</h3>
                         </div>
                         <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-100 text-amber-900">
                           {toHandleItems.length} kvar
@@ -1499,42 +1751,168 @@ export default function App() {
                         </div>
                       ) : (
                         <div className="space-y-2.5">
-                          {toHandleItems.map((item) => (
-                            <button
-                              key={item._key}
-                              onClick={() =>
-                                handleToggleItemDone(activeOrder, item.originalIndex, true)
-                              }
-                              className="w-full text-left p-4 rounded-xl border-2 border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 active:bg-emerald-100/60 transition-colors flex items-center justify-between gap-4 group cursor-pointer"
-                            >
-                              <div className="flex items-center gap-3.5 min-w-0">
-                                <div className="w-14 h-14 rounded-xl bg-slate-900 group-hover:bg-emerald-600 text-white flex flex-col items-center justify-center shrink-0 transition-colors">
-                                  <span className="text-xl font-black leading-none">
-                                    {item.quantity_to_pack}x
-                                  </span>
-                                  <span className="text-[10px] font-bold uppercase opacity-75 mt-0.5">
-                                    antal
-                                  </span>
+                          {toHandleItems.map((item) => {
+                            const isEditingThisWeight = activeWeightKey === item._key;
+                            const hasSavedWeight =
+                              item.actual_weight_kg !== null &&
+                              item.actual_weight_kg !== undefined;
+                            const isMultiQty = (Number(item.quantity_to_pack) || 1) > 1;
+
+                            return (
+                              <div
+                                key={item._key}
+                                className={`rounded-xl border-2 transition-colors ${
+                                  item.requires_weight && !hasSavedWeight
+                                    ? 'border-amber-400 bg-amber-50/30'
+                                    : 'border-slate-200 bg-white hover:border-emerald-400'
+                                }`}
+                              >
+                                <div className="p-3.5 sm:p-4 flex items-center justify-between gap-3">
+                                  {/* Clickable Main Pick Area */}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleItemDone(activeOrder, item.originalIndex, true)
+                                    }
+                                    className="flex-1 text-left flex items-center gap-3.5 min-w-0 group cursor-pointer"
+                                  >
+                                    <div className="w-14 h-14 rounded-xl bg-slate-900 group-hover:bg-emerald-600 text-white flex flex-col items-center justify-center shrink-0 transition-colors">
+                                      <span className="text-xl font-black leading-none">
+                                        {item.quantity_to_pack}x
+                                      </span>
+                                      <span className="text-[10px] font-bold uppercase opacity-75 mt-0.5">
+                                        antal
+                                      </span>
+                                    </div>
+
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs font-mono font-bold text-slate-500">
+                                          Art.nr: {item.sku}
+                                        </span>
+                                        {hasSavedWeight && (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-900 text-xs font-extrabold">
+                                            <Scale className="w-3 h-3" />
+                                            {item.actual_weight_kg} kg
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-base font-extrabold text-slate-900 leading-snug mt-0.5">
+                                        {item.product_name}
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  {/* Right Controls: Weight/Split Button + Pick Check Button */}
+                                  <div className="shrink-0 flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleOpenItemWeight(activeOrder, item.originalIndex);
+                                      }}
+                                      title={
+                                        isMultiQty
+                                          ? 'Dela ut 1 st på ny rad och ange individuell vikt'
+                                          : 'Ange eller ändra vikt (kg)'
+                                      }
+                                      className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                                        hasSavedWeight
+                                          ? 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-amber-50 hover:border-amber-300 hover:text-amber-900'
+                                      }`}
+                                    >
+                                      {isMultiQty ? (
+                                        <Split className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <Scale className="w-3.5 h-3.5" />
+                                      )}
+                                      <span className="hidden sm:inline">
+                                        {isMultiQty
+                                          ? 'Väg 1 st'
+                                          : hasSavedWeight
+                                          ? 'Ändra vikt'
+                                          : 'Ange vikt'}
+                                      </span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleToggleItemDone(activeOrder, item.originalIndex, true)
+                                      }
+                                      title="Markera som plockad"
+                                      className="w-10 h-10 rounded-xl border border-slate-200 hover:border-emerald-500 hover:bg-emerald-600 text-slate-500 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+                                    >
+                                      <Check className="w-5 h-5" />
+                                    </button>
+                                  </div>
                                 </div>
 
-                                <div className="min-w-0">
-                                  <div className="text-xs font-mono font-bold text-slate-500">
-                                    Art.nr: {item.sku}
-                                  </div>
-                                  <div className="text-base font-extrabold text-slate-900 leading-snug mt-0.5">
-                                    {item.product_name}
-                                  </div>
-                                </div>
-                              </div>
+                                {/* Inline Weight Input Drawer */}
+                                {isEditingThisWeight && (
+                                  <div className="px-4 pb-3.5 pt-2 border-t border-amber-200/80 bg-amber-50/70 rounded-b-xl flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                      <Scale className="w-4 h-4 text-amber-700 shrink-0" />
+                                      <span className="text-xs font-extrabold text-amber-950">
+                                        Vikt (kg):
+                                      </span>
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        autoFocus
+                                        value={weightDrafts[item._key] ?? ''}
+                                        onChange={(e) =>
+                                          setWeightDrafts((prev) => ({
+                                            ...prev,
+                                            [item._key]: e.target.value,
+                                          }))
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            handleSaveItemWeight(
+                                              activeOrder,
+                                              item.originalIndex,
+                                              item._key
+                                            );
+                                          } else if (e.key === 'Escape') {
+                                            setActiveWeightKey(null);
+                                          }
+                                        }}
+                                        placeholder="t.ex. 1.25"
+                                        className="w-28 px-2.5 py-1.5 rounded-lg border-2 border-amber-400 bg-white font-mono text-sm font-extrabold text-slate-900 focus:border-indigo-600 outline-none"
+                                      />
+                                      <span className="text-xs font-bold text-slate-500">kg</span>
+                                    </div>
 
-                              <div className="shrink-0 flex items-center gap-1.5 text-xs font-extrabold text-slate-400 group-hover:text-emerald-700">
-                                <span className="hidden sm:inline">Plocka</span>
-                                <div className="w-8 h-8 rounded-lg border border-slate-200 group-hover:border-emerald-500 group-hover:bg-emerald-600 group-hover:text-white flex items-center justify-center">
-                                  <Check className="w-4 h-4" />
-                                </div>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSaveItemWeight(
+                                            activeOrder,
+                                            item.originalIndex,
+                                            item._key
+                                          )
+                                        }
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+                                      >
+                                        Spara vikt
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveWeightKey(null)}
+                                        className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                                      >
+                                        Stäng
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                            </button>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </section>
@@ -1544,9 +1922,7 @@ export default function App() {
                       <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-100">
                         <div className="flex items-center gap-2">
                           <ShieldCheck className="w-5 h-5 text-emerald-600" />
-                          <h3 className="text-base font-extrabold text-slate-900">
-                            Plockade
-                          </h3>
+                          <h3 className="text-base font-extrabold text-slate-900">Plockade</h3>
                         </div>
                         <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-900">
                           {doneItems.length} klara
@@ -1594,8 +1970,17 @@ export default function App() {
                                 </div>
 
                                 <div className="min-w-0">
-                                  <div className="text-[11px] font-mono font-bold text-emerald-800/70">
-                                    {item.sku}
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[11px] font-mono font-bold text-emerald-800/70">
+                                      {item.sku}
+                                    </span>
+                                    {item.actual_weight_kg !== null &&
+                                      item.actual_weight_kg !== undefined && (
+                                        <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-900 text-[11px] font-extrabold">
+                                          <Scale className="w-3 h-3" />
+                                          {item.actual_weight_kg} kg
+                                        </span>
+                                      )}
                                   </div>
                                   <div className="text-sm font-bold text-slate-800 truncate">
                                     {item.product_name}
@@ -1624,14 +2009,13 @@ export default function App() {
       ======================================================================== */}
       {isPackAdmin && activeTab === 'admin' && (
         <main className="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-          {/* Add New Packer Card */}
           <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
             <div className="mb-4">
-              <h2 className="text-lg font-extrabold text-slate-900">
-                Administrera packare
-              </h2>
+              <h2 className="text-lg font-extrabold text-slate-900">Administrera packare</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Lägg till eller ta bort packare som visas i väljaren uppe till höger på alla datorer. Aktivera en valfri 4-siffrig PIN-kod om packaren ska verifiera sig vid byte.
+                Lägg till eller ta bort packare som visas i väljaren uppe till höger på alla
+                datorer. Aktivera en valfri 4-siffrig PIN-kod om packaren ska verifiera sig vid
+                byte.
               </p>
             </div>
 
@@ -1704,7 +2088,6 @@ export default function App() {
             </form>
           </section>
 
-          {/* Existing Packers List */}
           <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-extrabold text-slate-900">
@@ -1762,7 +2145,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Right Side Actions: Edit/Toggle PIN & Delete */}
                     <div className="flex flex-wrap items-center gap-2">
                       {isEditingThisPin ? (
                         <div className="flex items-center gap-1.5">
@@ -1855,9 +2237,7 @@ export default function App() {
                 <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center">
                   <Lock className="w-4 h-4" />
                 </div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Ange PIN-kod
-                </h3>
+                <h3 className="text-base font-extrabold text-slate-900">Ange PIN-kod</h3>
               </div>
               <button
                 type="button"
@@ -1870,7 +2250,8 @@ export default function App() {
 
             <p className="text-xs text-slate-600 mb-4 leading-relaxed">
               Skriv in den 4-siffriga PIN-koden för{' '}
-              <strong className="text-slate-900">{pinChallengePacker.name}</strong> för att byta aktiv packare.
+              <strong className="text-slate-900">{pinChallengePacker.name}</strong> för att byta
+              aktiv packare.
             </p>
 
             <form onSubmit={handleVerifyPinSubmit} className="space-y-4">
