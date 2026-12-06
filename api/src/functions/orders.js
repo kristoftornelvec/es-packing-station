@@ -1,6 +1,18 @@
 const { app } = require("@azure/functions");
 const { CosmosClient } = require("@azure/cosmos");
 
+function getUserRoles(request) {
+  const header = request.headers.get("x-ms-client-principal");
+  if (!header) return [];
+  try {
+    const decoded = Buffer.from(header, "base64").toString("utf8");
+    const principal = JSON.parse(decoded);
+    return Array.isArray(principal.userRoles) ? principal.userRoles : [];
+  } catch {
+    return [];
+  }
+}
+
 function getContainer() {
   const client = new CosmosClient(process.env.COSMOS_CONNECTION_STRING);
   return client.database("packing_db").container("orders");
@@ -105,13 +117,21 @@ app.http("getPackers", {
   },
 });
 
-// POST /api/packers -> saves shared packer roster & PIN settings
+// POST /api/packers -> saves shared packer roster & PIN settings (packadmin only)
 app.http("savePackers", {
   methods: ["POST"],
   authLevel: "anonymous",
   route: "packers",
   handler: async (request, context) => {
     try {
+      const roles = getUserRoles(request);
+      if (!roles.includes("packadmin")) {
+        return {
+          status: 403,
+          jsonBody: { error: "Endast användare med rollen packadmin får ändra packarlistan." },
+        };
+      }
+
       const body = await request.json();
       const container = getContainer();
       const doc = {

@@ -6,11 +6,11 @@
     },
     {
       "route": "/api/*",
-      "allowedRoles": ["packer"]
+      "allowedRoles": ["packer", "packadmin"]
     },
     {
       "route": "/*",
-      "allowedRoles": ["packer"]
+      "allowedRoles": ["packer", "packadmin"]
     }
   ],
   "responseOverrides": {

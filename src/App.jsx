@@ -118,6 +118,19 @@ export default function App() {
   const [syncError, setSyncError] = useState(null);
   const [lastSyncTime, setLastSyncTime] = useState(null);
 
+  // Check if user is Packadmin	
+  const [isPackAdmin, setIsPackAdmin] = useState(false);
+
+	useEffect(() => {
+	fetch('/.auth/me', { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const roles = data?.clientPrincipal?.userRoles || [];
+      setIsPackAdmin(roles.includes('packadmin'));
+    })
+    .catch(() => setIsPackAdmin(false));
+}, []);
+
   // Navigation State ('overview' | 'worker' | 'admin')
   const [activeTab, setActiveTab] = useState('overview');
   const [activeOrderId, setActiveOrderId] = useState(null);
@@ -889,17 +902,19 @@ export default function App() {
               )}
             </button>
 
-            <button
-              onClick={() => setActiveTab('admin')}
-              className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
-                activeTab === 'admin'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Settings className="w-4 h-4" />
-              <span>Admin</span>
-            </button>
+			{isPackAdmin && (
+				<button
+				onClick={() => setActiveTab('admin')}
+				className={`flex items-center gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+					activeTab === 'admin'
+					? 'bg-white text-slate-900 shadow-xs'
+					: 'text-slate-600 hover:text-slate-900'
+				}`}
+				>
+				<Settings className="w-4 h-4" />
+				<span>Admin</span>
+				</button>
+			)}
           </nav>
 
           {/* Right Controls: Active Packer Dropdown Selector & Queue Import */}
@@ -965,19 +980,20 @@ export default function App() {
                       );
                     })}
                   </div>
-
-                  <div className="border-t border-slate-100 pt-1 px-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowPackerDropdown(false);
-                        setActiveTab('admin');
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Settings className="w-3.5 h-3.5" />
-                      Hantera packare i Admin...
-                    </button>
+				{isPackAdmin && (
+					<div className="border-t border-slate-100 pt-1 px-2">
+						<button
+						type="button"
+						onClick={() => {
+							setShowPackerDropdown(false);
+							setActiveTab('admin');
+						}}
+						className="w-full px-2.5 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-100 flex items-center gap-1.5 cursor-pointer"
+						>
+						<Settings className="w-3.5 h-3.5" />
+						Hantera packare i Admin...
+						</button>
+				  )}
                   </div>
                 </div>
               )}
@@ -1606,7 +1622,7 @@ export default function App() {
       {/* ========================================================================
           TAB 3: ADMIN (MANAGE PACKERS & OPTIONAL 4-DIGIT PIN CODES)
       ======================================================================== */}
-      {activeTab === 'admin' && (
+      {isPackAdmin && activeTab === 'admin' && (
         <main className="flex-1 max-w-3xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
           {/* Add New Packer Card */}
           <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs">
