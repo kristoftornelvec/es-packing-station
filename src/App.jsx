@@ -80,7 +80,10 @@ function groupFlatQueueRowsToOrders(rows) {
         shipping_city: row.shipping_city || '',
         shipping_country: row.shipping_country || 'SE',
         recipient_phone: row.recipient_phone || '',
-        customer_note: row.customer_note || '',
+		// Add all possible tables for customer notes:
+		customer_note: String(
+			row.customer_note || row.customer_message || row.order_note || row.note || ''
+		).trim(),
         status: 'to_pack',
         assigned_to: null,
         items: [],
@@ -906,12 +909,19 @@ export default function App() {
             </span>
           </div>
 
-          {order.customer_note && (
-            <div className="mt-2.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-1.5">
-              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-              <span className="font-medium leading-snug">{order.customer_note}</span>
-            </div>
-          )}
+		{activeOrder.customer_note && (
+		<div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 text-amber-950 flex items-start gap-3 shadow-xs">
+			<AlertCircle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
+			<div className="min-w-0">
+			<div className="text-xs font-black uppercase tracking-wider text-amber-800">
+				Kundnotering / Meddelande från kund:
+			</div>
+			<div className="text-base font-extrabold text-slate-950 leading-snug mt-0.5 whitespace-pre-line">
+				{activeOrder.customer_note}
+			</div>
+			</div>
+		)}
+  </div>
 
           <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">
             {(order.items || []).slice(0, 3).map((item) => (
