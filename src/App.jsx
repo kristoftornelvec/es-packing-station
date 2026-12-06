@@ -28,6 +28,7 @@ import {
   KeyRound,
   Scale,
   Split,
+  Printer,
 } from 'lucide-react';
 
 const WORKER_ID_STORAGE_KEY = 'es_packing_selected_packer_id';
@@ -61,9 +62,57 @@ function formatShortDate(isoString) {
   }
 }
 
+function triggerLabelPrint(order) {
+  if (!order) return false;
+  let pdfSrc = order.label_url || null;
+
+  if (!pdfSrc && order.label_base64) {
+    try {
+      const byteChars = atob(order.label_base64);
+      const byteNumbers = new Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteNumbers[i] = byteChars.charCodeAt(i);
+      }
+      const blob = new Blob([new Uint8Array(byteNumbers)], { type: 'application/pdf' });
+      pdfSrc = URL.createObjectURL(blob);
+    } catch (err) {
+      console.error('Base64 PDF decode error:', err);
+      return false;
+    }
+  }
+
+  if (!pdfSrc) return false;
+
+  const existing = document.getElementById('dhl-label-print-frame');
+  if (existing) existing.remove();
+
+  const iframe = document.createElement('iframe');
+  iframe.id = 'dhl-label-print-frame';
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.src = pdfSrc;
+
+  iframe.onload = () => {
+    try {
+      iframe.contentWindow.focus();
+      iframe.contentWindow.print();
+    } catch {
+      window.open(pdfSrc, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  document.body.appendChild(iframe);
+  return true;
+}
+
 function groupFlatQueueRowsToOrders(rows) {
   const map = new Map();
   rows.forEach((row) => {
+    if (!row || typeof row !== 'object') return;
     const rawId = row.order_id ?? row.orderId ?? row.id;
     if (!rawId) return;
     const docId = String(rawId);
@@ -80,10 +129,9 @@ function groupFlatQueueRowsToOrders(rows) {
         shipping_city: row.shipping_city || '',
         shipping_country: row.shipping_country || 'SE',
         recipient_phone: row.recipient_phone || '',
-		// Add all possible tables for customer notes:
-		customer_note: String(
-			row.customer_note || row.customer_message || row.order_note || row.note || ''
-		).trim(),
+        customer_note: String(
+          row.customer_note || row.customer_message || row.order_note || row.note || ''
+        ).trim(),
         status: 'to_pack',
         assigned_to: null,
         items: [],
@@ -92,7 +140,7 @@ function groupFlatQueueRowsToOrders(rows) {
 
     const orderObj = map.get(docId);
     if (Array.isArray(row.items)) {
-      row.items.forEach((it) => {
+      row.items.filter(Boolean).forEach((it) => {
         orderObj.items.push({
           sku: String(it.sku || '-'),
           product_name: String(it.product_name || 'Okänd produkt'),
@@ -243,8 +291,8 @@ export default function App() {
       if (!res.ok) return;
       const data = await res.json();
       const list =
-        Array.isArray(data.packers) && data.packers.length > 0
-          ? data.packers
+        Array.isArray(data?.packers) && data.packers.length > 0
+          ? data.packers.filter(Boolean)
           : DEFAULT_PACKERS;
       setPackers(list);
 
@@ -278,24 +326,24 @@ export default function App() {
       const data = await res.json();
 
       if (pendingWritesRef.current === 0 || isInitial) {
-	const normalized = (Array.isArray(data) ? data : [])
-	.filter((doc) => doc && typeof doc === 'object' && (doc.id || doc.order_id))
-	.map((doc) => ({
-		...doc,
-		id: String(doc.id ?? doc.order_id),
-		assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
-		customer_note: String(
-		doc.customer_note || doc.customer_message || doc.order_note || doc.note || ''
-		).trim(),
-		items: (doc.items || [])
-		.filter(Boolean)
-		.map((it, idx) => ({
-			...it,
-			_key: it.line_uid || it.id || `${doc.id}_${it.sku || idx}_${idx}`,
-			picked: Boolean(it.picked ?? it.done ?? false),
-			actual_weight_kg: it.actual_weight_kg ?? null,
-		})),
-	}));
+        const normalized = (Array.isArray(data) ? data : [])
+          .filter((doc) => doc && typeof doc === 'object' && (doc.id || doc.order_id))
+          .map((doc) => ({
+            ...doc,
+            id: String(doc.id ?? doc.order_id),
+            assigned_to: doc.assigned_to ?? doc.claimedBy ?? '',
+            customer_note: String(
+              doc.customer_note || doc.customer_message || doc.order_note || doc.note || ''
+            ).trim(),
+            items: (doc.items || [])
+              .filter(Boolean)
+              .map((it, idx) => ({
+                ...it,
+                _key: it.line_uid || it.id || `${doc.id}_${it.sku || idx}_${idx}`,
+                picked: Boolean(it.picked ?? it.done ?? false),
+                actual_weight_kg: it.actual_weight_kg ?? null,
+              })),
+          }));
         setOrders(normalized);
       }
 
@@ -381,7 +429,7 @@ export default function App() {
       });
       if (!res.ok) throw new Error(`Kunde inte spara packarlista (${res.status})`);
       const saved = await res.json();
-      const finalList = Array.isArray(saved.packers) ? saved.packers : updatedList;
+      const finalList = Array.isArray(saved?.packers) ? saved.packers : updatedList;
       setPackers(finalList);
       if (successMsg) showToast(successMsg, 'success');
     } catch (err) {
@@ -467,7 +515,7 @@ export default function App() {
 
     const payload = {
       ...updatedOrder,
-      items: (updatedOrder.items || []).map(({ _key, done, ...rest }) => ({
+      items: (updatedOrder.items || []).filter(Boolean).map(({ _key, done, ...rest }) => ({
         ...rest,
         line_uid: rest.line_uid || _key,
         picked: Boolean(rest.picked ?? done ?? false),
@@ -475,7 +523,9 @@ export default function App() {
     };
 
     setOrders((prev) =>
-      prev.map((o) => (String(o.id) === String(updatedOrder.id) ? updatedOrder : o))
+      prev
+        .filter((o) => o && typeof o === 'object')
+        .map((o) => (String(o.id) === String(updatedOrder.id) ? updatedOrder : o))
     );
 
     try {
@@ -492,7 +542,7 @@ export default function App() {
           'error'
         );
         await fetchOrders(true);
-        return false;
+        return null;
       }
 
       if (!res.ok) {
@@ -500,33 +550,45 @@ export default function App() {
       }
 
       const savedDoc = await res.json();
-	  if (!savedDoc || typeof savedDoc !== 'object' || (!savedDoc.id && !savedDoc.order_id)) {
-		await fetchOrders(true);
-	  return updatedOrder;
-}
+      if (!savedDoc || typeof savedDoc !== 'object' || (!savedDoc.id && !savedDoc.order_id)) {
+        await fetchOrders(true);
+        return updatedOrder;
+      }
+
       const normalizedSaved = {
         ...savedDoc,
         id: String(savedDoc.id ?? savedDoc.order_id),
         assigned_to: savedDoc.assigned_to ?? savedDoc.claimedBy ?? '',
-        items: (savedDoc.items || []).map((it, idx) => ({
-          ...it,
-          _key: it.line_uid || it.id || `${savedDoc.id}_${it.sku || idx}_${idx}`,
-          picked: Boolean(it.picked ?? it.done ?? false),
-          actual_weight_kg: it.actual_weight_kg ?? null,
-        })),
+        customer_note: String(
+          savedDoc.customer_note ||
+            savedDoc.customer_message ||
+            savedDoc.order_note ||
+            savedDoc.note ||
+            ''
+        ).trim(),
+        items: (savedDoc.items || [])
+          .filter(Boolean)
+          .map((it, idx) => ({
+            ...it,
+            _key: it.line_uid || it.id || `${savedDoc.id}_${it.sku || idx}_${idx}`,
+            picked: Boolean(it.picked ?? it.done ?? false),
+            actual_weight_kg: it.actual_weight_kg ?? null,
+          })),
       };
 
       setOrders((prev) =>
-        prev.map((o) => (String(o.id) === String(normalizedSaved.id) ? normalizedSaved : o))
+        prev
+          .filter((o) => o && typeof o === 'object')
+          .map((o) => (String(o.id) === String(normalizedSaved.id) ? normalizedSaved : o))
       );
       setSyncError(null);
       setLastSyncTime(new Date());
-      return true;
+      return normalizedSaved;
     } catch (err) {
       console.error('Cosmos save error:', err);
       setOrders(previousOrders);
       showToast(err.message || 'Fel vid sparande till databasen', 'error');
-      return false;
+      return null;
     } finally {
       pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
     }
@@ -556,14 +618,13 @@ export default function App() {
       address_modified_at_utc: new Date().toISOString(),
     };
 
-    const ok = await saveOrderWithETag(updated);
-    if (ok) {
+    const saved = await saveOrderWithETag(updated);
+    if (saved) {
       setIsEditingAddress(false);
       showToast('Leveransadress uppdaterad', 'success');
     }
   };
 
-  // Splits 1 unit onto a separate line if quantity_to_pack > 1, and opens weight input
   const handleOpenItemWeight = async (order, itemIndex) => {
     const targetItem = order.items[itemIndex];
     if (!targetItem) return;
@@ -587,7 +648,6 @@ export default function App() {
       };
 
       const nextItems = [...order.items];
-      // Place the newly separated 1x weighted item right below the remaining row
       nextItems.splice(itemIndex, 1, remainingItem, singleWeighedItem);
 
       const updatedOrder = {
@@ -602,7 +662,6 @@ export default function App() {
       await saveOrderWithETag(updatedOrder);
       showToast(`Delade ut 1x ${targetItem.product_name} för individuell vägning`, 'info');
     } else {
-      // Single item (qty === 1): open inline weight input directly on this line
       setActiveWeightKey(targetItem._key);
       setWeightDrafts((prev) => ({
         ...prev,
@@ -617,7 +676,6 @@ export default function App() {
   const handleSaveItemWeight = async (order, itemIndex, itemKey) => {
     const rawStr = String(weightDrafts[itemKey] ?? '').trim().replace(',', '.');
     if (!rawStr) {
-      // Clear weight if saved empty
       const nextItems = order.items.map((it, idx) =>
         idx === itemIndex ? { ...it, actual_weight_kg: null, requires_weight: false } : it
       );
@@ -640,14 +698,14 @@ export default function App() {
     );
 
     setActiveWeightKey(null);
-    const ok = await saveOrderWithETag({
+    const saved = await saveOrderWithETag({
       ...order,
       items: nextItems,
       status: order.status === 'to_pack' ? 'packing' : order.status,
       assigned_to: order.assigned_to || workerName.trim() || 'Packare 1',
     });
 
-    if (ok) {
+    if (saved) {
       showToast(`Vikt sparad: ${roundedWeight} kg`, 'success');
     }
   };
@@ -655,37 +713,23 @@ export default function App() {
   // ============================================================================
   // DERIVED COUNTS & FILTERED LISTS
   // ============================================================================
+  const validOrders = useMemo(
+    () => (Array.isArray(orders) ? orders : []).filter((o) => o && typeof o === 'object' && o.id),
+    [orders]
+  );
+
   const counts = useMemo(() => {
     return {
-      to_pack: orders.filter((o) => o && o.status === 'to_pack').length,
-      packing: orders.filter((o) => o && o.status === 'packing').length,
-      done: orders.filter((o) => o && o.status === 'done').length,
-      total: orders.length,
+      to_pack: validOrders.filter((o) => o.status === 'to_pack').length,
+      packing: validOrders.filter((o) => o.status === 'packing').length,
+      done: validOrders.filter((o) => o.status === 'done').length,
+      total: validOrders.length,
     };
-  }, [orders]);
+  }, [validOrders]);
 
-   const filteredOrders = useMemo(() => {
-      const q = searchQuery.trim().toLowerCase();
-      return (Array.isArray(orders) ? orders : [])
-        .filter((order) => order && typeof order === 'object' && order.id)
-        .filter((order) => {
-          if (statusFilter !== 'all' && order.status !== statusFilter) return false;
-          if (!q) return true;
-          const matchOrderNum = String(order.order_number || '').toLowerCase().includes(q);
-          const matchName = String(order.recipient_name || '').toLowerCase().includes(q);
-          const matchCity = String(order.shipping_city || '').toLowerCase().includes(q);
-          const matchWorker = String(order.assigned_to || '').toLowerCase().includes(q);
-          const matchSku = (order.items || []).some(
-            (it) =>
-              it &&
-              (String(it.sku || '').toLowerCase().includes(q) ||
-                String(it.product_name || '').toLowerCase().includes(q))
-          );
-          return matchOrderNum || matchName || matchCity || matchWorker || matchSku;
-        });
-    }, [orders, statusFilter, searchQuery]);
+  const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return orders.filter((order) => {
+    return validOrders.filter((order) => {
       if (statusFilter !== 'all' && order.status !== statusFilter) return false;
       if (!q) return true;
       const matchOrderNum = String(order.order_number || '').toLowerCase().includes(q);
@@ -694,17 +738,18 @@ export default function App() {
       const matchWorker = String(order.assigned_to || '').toLowerCase().includes(q);
       const matchSku = (order.items || []).some(
         (it) =>
-          String(it.sku || '').toLowerCase().includes(q) ||
-          String(it.product_name || '').toLowerCase().includes(q)
+          it &&
+          (String(it.sku || '').toLowerCase().includes(q) ||
+            String(it.product_name || '').toLowerCase().includes(q))
       );
       return matchOrderNum || matchName || matchCity || matchWorker || matchSku;
     });
-  }, [orders, statusFilter, searchQuery]);
+  }, [validOrders, statusFilter, searchQuery]);
 
   const activeOrder = useMemo(() => {
     if (!activeOrderId) return null;
-    return orders.find((o) => String(o.id) === String(activeOrderId)) || null;
-  }, [orders, activeOrderId]);
+    return validOrders.find((o) => String(o.id) === String(activeOrderId)) || null;
+  }, [validOrders, activeOrderId]);
 
   const activePackerObj = useMemo(
     () => packers.find((p) => p.id === selectedPackerId) || packers[0] || DEFAULT_PACKERS[0],
@@ -731,8 +776,8 @@ export default function App() {
       started_at_utc: order.started_at_utc || new Date().toISOString(),
     };
 
-    const ok = await saveOrderWithETag(updated);
-    if (ok) {
+    const saved = await saveOrderWithETag(updated);
+    if (saved) {
       setActiveOrderId(String(order.id));
       setActiveTab('worker');
       setConfirmEarlyComplete(false);
@@ -748,8 +793,8 @@ export default function App() {
       assigned_to: null,
     };
 
-    const ok = await saveOrderWithETag(updated);
-    if (ok) {
+    const saved = await saveOrderWithETag(updated);
+    if (saved) {
       setActiveOrderId(null);
       setActiveTab('overview');
       showToast(`Order #${order.order_number} återförd till Att packa`, 'info');
@@ -759,7 +804,6 @@ export default function App() {
   const handleToggleItemDone = async (order, itemIndex, targetPickedState) => {
     if (!order) return;
     const item = order.items[itemIndex];
-    // Prevent marking a weight-required item as picked before its weight is filled in
     if (targetPickedState && item?.requires_weight && !item?.actual_weight_kg) {
       setActiveWeightKey(item._key);
       showToast('Fyll i vikten (kg) på raden innan du bockar av den', 'error');
@@ -802,12 +846,18 @@ export default function App() {
       completed_at_utc: new Date().toISOString(),
     };
 
-    const ok = await saveOrderWithETag(updated);
-    if (ok) {
+    const saved = await saveOrderWithETag(updated);
+    if (saved) {
       setConfirmEarlyComplete(false);
-      showToast(`Order #${order.order_number} markerad som KLAR!`, 'success');
+      const printed = triggerLabelPrint(saved);
+      showToast(
+        printed
+          ? `Order #${order.order_number} KLAR — skriver ut fraktsedel!`
+          : `Order #${order.order_number} markerad som KLAR!`,
+        'success'
+      );
 
-      const nextOrder = orders.find(
+      const nextOrder = validOrders.find(
         (o) => String(o.id) !== String(order.id) && o.status === 'to_pack'
       );
       setActiveOrderId(null);
@@ -827,8 +877,8 @@ export default function App() {
       completed_at_utc: null,
     };
 
-    const ok = await saveOrderWithETag(updated);
-    if (ok) {
+    const saved = await saveOrderWithETag(updated);
+    if (saved) {
       setActiveOrderId(String(order.id));
       setActiveTab('worker');
       showToast(`Order #${order.order_number} öppnad igen för kontroll`, 'info');
@@ -877,18 +927,20 @@ export default function App() {
   // SUB-COMPONENTS FOR CLARITY & SPEED
   // ============================================================================
   const renderOrderCard = (order) => {
-	  if (!order) return null;
+    if (!order || typeof order !== 'object') return null;
+
     const totalQty = (order.items || []).reduce(
-      (acc, it) => acc + (Number(it.quantity_to_pack) || 1),
+      (acc, it) => acc + (Number(it?.quantity_to_pack) || 1),
       0
     );
     const doneQty = (order.items || [])
-      .filter((it) => it.picked)
-      .reduce((acc, it) => acc + (Number(it.quantity_to_pack) || 1), 0);
+      .filter((it) => it?.picked)
+      .reduce((acc, it) => acc + (Number(it?.quantity_to_pack) || 1), 0);
     const isClaimedByOther =
       order.status === 'packing' &&
       order.assigned_to &&
       order.assigned_to.toLowerCase() !== workerName.trim().toLowerCase();
+    const hasLabel = Boolean(order.label_url || order.label_base64);
 
     return (
       <div
@@ -905,7 +957,7 @@ export default function App() {
           <div className="flex items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2">
               <span className="text-lg font-extrabold tracking-tight text-slate-900">
-                #{String(order.order_number).replace(/^#/, '')}
+                #{String(order.order_number || order.id).replace(/^#/, '')}
               </span>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
                 <Clock className="w-3 h-3" />
@@ -940,19 +992,12 @@ export default function App() {
             </span>
           </div>
 
-		{activeOrder?.customer_note && (
-		<div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 text-amber-950 flex items-start gap-3 shadow-xs">
-			<AlertCircle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
-			<div className="min-w-0">
-			<div className="text-xs font-black uppercase tracking-wider text-amber-800">
-				Kundnotering / Meddelande från kund:
-			</div>
-			<div className="text-base font-extrabold text-slate-950 leading-snug mt-0.5 whitespace-pre-line">
-				{activeOrder?.customer_note}
-			</div>
-			</div>
-		</div>
-		)}
+          {order?.customer_note && (
+            <div className="mt-2.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-1.5">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span className="font-bold leading-snug">{order.customer_note}</span>
+            </div>
+          )}
 
           <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">
             {(order.items || []).slice(0, 3).map((item) => (
@@ -1022,13 +1067,25 @@ export default function App() {
           )}
 
           {order.status === 'done' && (
-            <button
-              onClick={() => handleReopenDoneOrder(order)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 text-xs font-semibold cursor-pointer"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Öppna igen
-            </button>
+            <div className="flex items-center gap-1.5">
+              {hasLabel && (
+                <button
+                  onClick={() => triggerLabelPrint(order)}
+                  title="Skriv ut DHL-fraktsedel igen"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Printer className="w-3 h-3" />
+                  Fraktsedel
+                </button>
+              )}
+              <button
+                onClick={() => handleReopenDoneOrder(order)}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Öppna igen
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -1066,7 +1123,7 @@ export default function App() {
                 ) : (
                   <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    Azure Cosmos Live ({orders.length} ordrar)
+                    Azure Cosmos Live ({validOrders.length} ordrar)
                     {lastSyncTime && (
                       <span className="text-slate-400 font-normal hidden md:inline">
                         • {lastSyncTime.toLocaleTimeString('sv-SE')}
@@ -1322,14 +1379,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-100 text-amber-900">
-                    {filteredorders.filter((o) => o && o.status === 'to_pack').length}
+                    {filteredOrders.filter((o) => o.status === 'to_pack').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'to_pack')
                     .map((order) => renderOrderCard(order))}
-                  {filteredorders.filter((o) => o && o.status === 'to_pack').length === 0 && (
+                  {filteredOrders.filter((o) => o.status === 'to_pack').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs font-semibold text-slate-400">
                       Inga ordrar väntar på att packas
                     </div>
@@ -1347,14 +1404,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-900">
-                    {filteredorders.filter((o) => o && o.status === 'packing').length}
+                    {filteredOrders.filter((o) => o.status === 'packing').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'packing')
                     .map((order) => renderOrderCard(order))}
-                  {filteredorders.filter((o) => o && o.status === 'packing').length === 0 && (
+                  {filteredOrders.filter((o) => o.status === 'packing').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-indigo-200 p-8 text-center text-xs font-semibold text-indigo-400">
                       Ingen order packas just nu
                     </div>
@@ -1372,14 +1429,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-900">
-                    {filteredorders.filter((o) => o && o.status === 'done').length}
+                    {filteredOrders.filter((o) => o.status === 'done').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'done')
                     .map((order) => renderOrderCard(order))}
-                  {filteredorders.filter((o) => o && o.status === 'done').length === 0 && (
+                  {filteredOrders.filter((o) => o.status === 'done').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-emerald-200 p-8 text-center text-xs font-semibold text-emerald-600/60">
                       Inga klarmarkerade ordrar ännu
                     </div>
@@ -1426,13 +1483,13 @@ export default function App() {
                   </button>
                 </div>
 
-                {orders.filter((o) => o && o.status === 'packing').length > 0 && (
+                {validOrders.filter((o) => o.status === 'packing').length > 0 && (
                   <div className="mb-6">
                     <div className="text-xs font-extrabold uppercase tracking-wider text-indigo-700 mb-2">
                       Pågående packning
                     </div>
                     <div className="space-y-2">
-                      {orders
+                      {validOrders
                         .filter((o) => o.status === 'packing')
                         .map((ord) => (
                           <button
@@ -1467,11 +1524,11 @@ export default function App() {
                   Väntar i kö ({counts.to_pack})
                 </div>
                 <div className="space-y-2.5">
-                  {orders
+                  {validOrders
                     .filter((o) => o.status === 'to_pack')
                     .map((ord, idx) => {
                       const totalUnits = (ord.items || []).reduce(
-                        (sum, it) => sum + (Number(it.quantity_to_pack) || 1),
+                        (sum, it) => sum + (Number(it?.quantity_to_pack) || 1),
                         0
                       );
                       return (
@@ -1503,9 +1560,9 @@ export default function App() {
                               {ord.recipient_name} — {ord.shipping_postcode} {ord.shipping_city}
                             </div>
                             {ord?.customer_note && (
-                              <div className="text-xs font-semibold text-amber-800 mt-1 flex items-center gap-1">
+                              <div className="text-xs font-bold text-amber-800 mt-1 flex items-center gap-1">
                                 <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
-                                {ord?.customer_note}
+                                {ord.customer_note}
                               </div>
                             )}
                           </div>
@@ -1700,14 +1757,17 @@ export default function App() {
                       </div>
                     </div>
 
+                    {/* Prominent Bold Customer Note Callout Banner */}
                     {activeOrder?.customer_note && (
-                      <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center gap-2.5">
-                        <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
-                        <div className="text-sm">
-                          <span className="font-extrabold uppercase text-xs tracking-wider text-amber-800 mr-2">
-                            Kundnotering:
-                          </span>
-                          <span className="font-semibold">{activeOrder?.customer_note}</span>
+                      <div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 text-amber-950 flex items-start gap-3 shadow-xs">
+                        <AlertCircle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-black uppercase tracking-wider text-amber-800">
+                            Kundnotering / Meddelande från kund:
+                          </div>
+                          <div className="text-base font-extrabold text-slate-950 leading-snug mt-0.5 whitespace-pre-line">
+                            {activeOrder.customer_note}
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1809,7 +1869,6 @@ export default function App() {
                                 }`}
                               >
                                 <div className="p-3.5 sm:p-4 flex items-center justify-between gap-3">
-                                  {/* Clickable Main Pick Area */}
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -1844,7 +1903,6 @@ export default function App() {
                                     </div>
                                   </button>
 
-                                  {/* Right Controls: Weight/Split Button + Pick Check Button */}
                                   <div className="shrink-0 flex items-center gap-2">
                                     <button
                                       type="button"
@@ -1890,7 +1948,6 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                {/* Inline Weight Input Drawer */}
                                 {isEditingThisWeight && (
                                   <div className="px-4 pb-3.5 pt-2 border-t border-amber-200/80 bg-amber-50/70 rounded-b-xl flex flex-wrap items-center justify-between gap-2">
                                     <div className="flex items-center gap-2">
