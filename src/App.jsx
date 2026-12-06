@@ -500,10 +500,10 @@ export default function App() {
       }
 
       const savedDoc = await res.json();
-	  if (!savedDoc || typeof savedDoc !== 'object') {
+	  if (!savedDoc || typeof savedDoc !== 'object' || (!savedDoc.id && !savedDoc.order_id)) {
 		await fetchOrders(true);
-		return updatedOrder;
-	  }
+	  return updatedOrder;
+}
       const normalizedSaved = {
         ...savedDoc,
         id: String(savedDoc.id ?? savedDoc.order_id),
@@ -657,14 +657,33 @@ export default function App() {
   // ============================================================================
   const counts = useMemo(() => {
     return {
-      to_pack: orders.filter((o) => o.status === 'to_pack').length,
-      packing: orders.filter((o) => o.status === 'packing').length,
-      done: orders.filter((o) => o.status === 'done').length,
+      to_pack: orders.filter((o) => o && o.status === 'to_pack').length,
+      packing: orders.filter((o) => o && o.status === 'packing').length,
+      done: orders.filter((o) => o && o.status === 'done').length,
       total: orders.length,
     };
   }, [orders]);
 
-  const filteredOrders = useMemo(() => {
+   const filteredOrders = useMemo(() => {
+      const q = searchQuery.trim().toLowerCase();
+      return (Array.isArray(orders) ? orders : [])
+        .filter((order) => order && typeof order === 'object' && order.id)
+        .filter((order) => {
+          if (statusFilter !== 'all' && order.status !== statusFilter) return false;
+          if (!q) return true;
+          const matchOrderNum = String(order.order_number || '').toLowerCase().includes(q);
+          const matchName = String(order.recipient_name || '').toLowerCase().includes(q);
+          const matchCity = String(order.shipping_city || '').toLowerCase().includes(q);
+          const matchWorker = String(order.assigned_to || '').toLowerCase().includes(q);
+          const matchSku = (order.items || []).some(
+            (it) =>
+              it &&
+              (String(it.sku || '').toLowerCase().includes(q) ||
+                String(it.product_name || '').toLowerCase().includes(q))
+          );
+          return matchOrderNum || matchName || matchCity || matchWorker || matchSku;
+        });
+    }, [orders, statusFilter, searchQuery]);
     const q = searchQuery.trim().toLowerCase();
     return orders.filter((order) => {
       if (statusFilter !== 'all' && order.status !== statusFilter) return false;
@@ -921,7 +940,7 @@ export default function App() {
             </span>
           </div>
 
-		{activeOrder.customer_note && (
+		{activeOrder?.customer_note && (
 		<div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 text-amber-950 flex items-start gap-3 shadow-xs">
 			<AlertCircle className="w-6 h-6 text-amber-700 shrink-0 mt-0.5" />
 			<div className="min-w-0">
@@ -929,7 +948,7 @@ export default function App() {
 				Kundnotering / Meddelande från kund:
 			</div>
 			<div className="text-base font-extrabold text-slate-950 leading-snug mt-0.5 whitespace-pre-line">
-				{activeOrder.customer_note}
+				{activeOrder?.customer_note}
 			</div>
 			</div>
 		</div>
@@ -1303,14 +1322,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-amber-100 text-amber-900">
-                    {filteredOrders.filter((o) => o.status === 'to_pack').length}
+                    {filteredorders.filter((o) => o && o.status === 'to_pack').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'to_pack')
                     .map((order) => renderOrderCard(order))}
-                  {filteredOrders.filter((o) => o.status === 'to_pack').length === 0 && (
+                  {filteredorders.filter((o) => o && o.status === 'to_pack').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs font-semibold text-slate-400">
                       Inga ordrar väntar på att packas
                     </div>
@@ -1328,14 +1347,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-900">
-                    {filteredOrders.filter((o) => o.status === 'packing').length}
+                    {filteredorders.filter((o) => o && o.status === 'packing').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'packing')
                     .map((order) => renderOrderCard(order))}
-                  {filteredOrders.filter((o) => o.status === 'packing').length === 0 && (
+                  {filteredorders.filter((o) => o && o.status === 'packing').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-indigo-200 p-8 text-center text-xs font-semibold text-indigo-400">
                       Ingen order packas just nu
                     </div>
@@ -1353,14 +1372,14 @@ export default function App() {
                     </h2>
                   </div>
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-extrabold bg-emerald-100 text-emerald-900">
-                    {filteredOrders.filter((o) => o.status === 'done').length}
+                    {filteredorders.filter((o) => o && o.status === 'done').length}
                   </span>
                 </div>
                 <div className="space-y-3">
                   {filteredOrders
                     .filter((o) => o.status === 'done')
                     .map((order) => renderOrderCard(order))}
-                  {filteredOrders.filter((o) => o.status === 'done').length === 0 && (
+                  {filteredorders.filter((o) => o && o.status === 'done').length === 0 && (
                     <div className="bg-white/70 rounded-xl border border-dashed border-emerald-200 p-8 text-center text-xs font-semibold text-emerald-600/60">
                       Inga klarmarkerade ordrar ännu
                     </div>
@@ -1407,7 +1426,7 @@ export default function App() {
                   </button>
                 </div>
 
-                {orders.filter((o) => o.status === 'packing').length > 0 && (
+                {orders.filter((o) => o && o.status === 'packing').length > 0 && (
                   <div className="mb-6">
                     <div className="text-xs font-extrabold uppercase tracking-wider text-indigo-700 mb-2">
                       Pågående packning
@@ -1483,10 +1502,10 @@ export default function App() {
                             <div className="text-sm font-medium text-slate-700 mt-0.5">
                               {ord.recipient_name} — {ord.shipping_postcode} {ord.shipping_city}
                             </div>
-                            {ord.customer_note && (
+                            {ord?.customer_note && (
                               <div className="text-xs font-semibold text-amber-800 mt-1 flex items-center gap-1">
                                 <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
-                                {ord.customer_note}
+                                {ord?.customer_note}
                               </div>
                             )}
                           </div>
@@ -1681,14 +1700,14 @@ export default function App() {
                       </div>
                     </div>
 
-                    {activeOrder.customer_note && (
+                    {activeOrder?.customer_note && (
                       <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center gap-2.5">
                         <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
                         <div className="text-sm">
                           <span className="font-extrabold uppercase text-xs tracking-wider text-amber-800 mr-2">
                             Kundnotering:
                           </span>
-                          <span className="font-semibold">{activeOrder.customer_note}</span>
+                          <span className="font-semibold">{activeOrder?.customer_note}</span>
                         </div>
                       </div>
                     )}
