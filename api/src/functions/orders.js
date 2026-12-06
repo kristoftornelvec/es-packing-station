@@ -58,8 +58,13 @@ async function syncOrderToWooCommerce(orderDoc, context) {
   }
 
   const wcOrderId = orderDoc.order_id || orderDoc.id;
-  const authHeader = "Basic " + Buffer.from(`${ck}:${cs}`).toString("base64");
-  const endpoint = `${storeUrl}/wp-json/wc/v3/orders/${wcOrderId}`;
+  const authParams = new URLSearchParams({
+    consumer_key: ck.trim(),
+    consumer_secret: cs.trim(),
+  });
+  const endpoint = `${storeUrl}/wp-json/wc/v3/orders/${wcOrderId}?${authParams.toString()}`;
+//  const authHeader = "Basic " + Buffer.from(`${ck}:${cs}`).toString("base64");
+//  const endpoint = `${storeUrl}/wp-json/wc/v3/orders/${wcOrderId}`;
 
   const shippingUpdate = {
     address_1: orderDoc.shipping_address_1 || "",
@@ -85,7 +90,6 @@ async function syncOrderToWooCommerce(orderDoc, context) {
     const getRes = await fetch(endpoint, {
       method: "GET",
       headers: {
-        Authorization: authHeader,
         "Content-Type": "application/json",
       },
     });
