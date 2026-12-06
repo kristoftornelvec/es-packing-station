@@ -920,8 +920,8 @@ export default function App() {
 				{activeOrder.customer_note}
 			</div>
 			</div>
+		</div>
 		)}
-  </div>
 
           <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">
             {(order.items || []).slice(0, 3).map((item) => (
