@@ -1,451 +1,277 @@
-/**
- * Orders.js (CommonJS)
- *
- * 1. Builds a DHL Freight Sweden shipment payload from a Cosmos/WooCommerce order.
- * 2. Calls DHL Print API (`POST /print/printdocuments`) to book shipping & generate the PDF label.
- * 3. Decodes the Base64 PDF string into a raw Node.js `Buffer` (and returns Base64 for storage).
- * 4. Updates WooCommerce order (`PUT /wp-json/wc/v3/orders/:id`) with `tracking_number` and `status: "completed"`.
- * 5. Supports step-by-step API process status & logging for the packer UI (`api_process` / `api_log`).
- */
+const { app } = require('@azure/functions');
+const { CosmosClient } = require('@azure/cosmos');
+const { processCompletedOrder } = require('../dhlService');
 
-const isSandbox = process.env.DHL_ENV === 'sandbox';
+// ==============================================================================
+// COSMOS DB CONNECTION (Matches your existing env var names or standard defaults)
+// ==============================================================================
+const connStr =
+  process.env.COSMOS_CONNECTION_STRING ||
+  process.env.Es_packing_station_CosmosDB ||
+  process.env.COSMOS_DB_CONNECTION_STRING ||
+  '';
 
-const CONFIG = {
-  wcBaseUrl: (process.env.WC_BASE_URL || 'https://www.eldsbergachark.se').replace(/\/$/, ''),
-  wcConsumerKey: process.env.WC_CONSUMER_KEY || '',
-  wcConsumerSecret: process.env.WC_CONSUMER_SECRET || '',
-  dhlBaseUrl: isSandbox
-    ? 'https://test-api.freight-logistics.dhl.com/printapi/v1'
-    : 'https://api.freight-logistics.dhl.com/printapi/v1',
-  dhlClientKey: isSandbox
-    ? process.env.DHL_CLIENT_KEY_TEST || ''
-    : process.env.DHL_CLIENT_KEY || '',
-  dhlCustomerNumber: process.env.DHL_CUSTOMER_NUMBER || '',
-  consignor: {
-    name: process.env.DHL_SENDER_NAME || 'Eldsberga Chark AB',
-    contactName: process.env.DHL_SENDER_CONTACT || 'Packstation',
-    street: process.env.DHL_SENDER_STREET || 'Eldsbergavägen',
-    streetNumber: process.env.DHL_SENDER_STREET_NO || '1',
-    cityName: process.env.DHL_SENDER_CITY || 'Eldsberga',
-    postalCode: process.env.DHL_SENDER_POSTCODE || '30597',
-    countryCode: 'SE',
-    phone: process.env.DHL_SENDER_PHONE || '+463542000',
-    email: process.env.DHL_SENDER_EMAIL || 'order@eldsbergachark.se',
+const dbName = process.env.COSMOS_DB_NAME || 'packing_db';
+const ordersContainerName = process.env.COSMOS_ORDERS_CONTAINER || 'orders';
+const historyContainerName = process.env.COSMOS_HISTORY_CONTAINER || 'history';
+const packersContainerName = process.env.COSMOS_PACKERS_CONTAINER || 'packers';
+
+let dbClient = null;
+function getContainers() {
+  if (!connStr) {
+    throw new Error('Missing COSMOS_CONNECTION_STRING environment variable.');
+  }
+  if (!dbClient) {
+    const client = new CosmosClient(connStr);
+    dbClient = client.database(dbName);
+  }
+  return {
+    ordersContainer: dbClient.container(ordersContainerName),
+    historyContainer: dbClient.container(historyContainerName),
+    packersContainer: dbClient.container(packersContainerName),
+  };
+}
+
+// ==============================================================================
+// HELPER: RESOLVE ACTIVE PACKER FROM x-packer-session HEADER
+// ==============================================================================
+async function resolvePacker(request, packersContainer) {
+  const sessionHeader = request.headers.get('x-packer-session') || '';
+  if (!sessionHeader) return null;
+
+  // Supports both plain packer ID session tokens or JSON/base64 session payloads
+  try {
+    const decoded = JSON.parse(Buffer.from(sessionHeader, 'base64').toString('utf8'));
+    if (decoded?.id && decoded?.name) return decoded;
+  } catch {
+    // Fallback: look up packer in roster or return session identifier
+  }
+
+  try {
+    const { resources } = await packersContainer.items
+      .query('SELECT * FROM c')
+      .fetchAll();
+    const roster = resources.flatMap((r) => (Array.isArray(r.packers) ? r.packers : [r]));
+    const found = roster.find(
+      (p) => p.id === sessionHeader || p.session === sessionHeader
+    );
+    if (found) return { id: found.id, name: found.name };
+  } catch {
+    // Ignore if packers container isn't queried this way
+  }
+
+  return { id: sessionHeader, name: sessionHeader };
+}
+
+// ==============================================================================
+// 1. GET & POST /api/orders
+// ==============================================================================
+app.http('orders', {
+  methods: ['GET', 'POST'],
+  authLevel: 'anonymous',
+  route: 'orders',
+  handler: async (request, context) => {
+    try {
+      const { ordersContainer, packersContainer } = getContainers();
+
+      // --- GET /api/orders: Return all active orders (to_pack, packing, done) ---
+      if (request.method === 'GET') {
+        const { resources } = await ordersContainer.items
+          .query('SELECT * FROM c WHERE IS_DEFINED(c.order_id)')
+          .fetchAll();
+        return {
+          status: 200,
+          jsonBody: resources,
+        };
+      }
+
+      // --- POST /api/orders: Mutate order state ---
+      const body = await request.json();
+      const { id, _etag, action, items, address } = body || {};
+      if (!id || !action) {
+        return { status: 400, jsonBody: { error: 'Missing order id or action.' } };
+      }
+
+      const packer = await resolvePacker(request, packersContainer);
+      if (!packer) {
+        return { status: 403, jsonBody: { error: 'PACKER_SESSION_REQUIRED', message: 'PACKER_SESSION_REQUIRED' } };
+      }
+
+      const docId = String(id);
+      const { resource: existing } = await ordersContainer.item(docId, docId).read();
+      if (!existing) {
+        return { status: 404, jsonBody: { error: `Order ${docId} not found.` } };
+      }
+
+      if (_etag && existing._etag && _etag !== existing._etag) {
+        return { status: 409, jsonBody: { error: 'Conflict: order modified by another user.' } };
+      }
+
+      const nowIso = new Date().toISOString();
+      let updated = { ...existing };
+
+      switch (action) {
+        case 'claim':
+        case 'takeover':
+          updated.status = 'packing';
+          updated.assigned_to = packer.name;
+          updated.assigned_to_id = packer.id;
+          updated.claimed_at = nowIso;
+          break;
+
+        case 'release':
+          updated.status = 'to_pack';
+          updated.assigned_to = null;
+          updated.assigned_to_id = null;
+          break;
+
+        case 'reopen':
+          updated.status = 'packing';
+          updated.assigned_to = packer.name;
+          updated.assigned_to_id = packer.id;
+          break;
+
+        case 'update':
+          if (Array.isArray(items)) updated.items = items;
+          if (address && typeof address === 'object') {
+            updated.shipping_address_1 = address.shipping_address_1 ?? updated.shipping_address_1;
+            updated.shipping_postcode = address.shipping_postcode ?? updated.shipping_postcode;
+            updated.shipping_city = address.shipping_city ?? updated.shipping_city;
+            updated.shipping_country = address.shipping_country ?? updated.shipping_country;
+          }
+          break;
+
+        case 'complete':
+          if (Array.isArray(items)) updated.items = items;
+          updated.status = 'done';
+          updated.packed_at = nowIso;
+          updated.assigned_to = updated.assigned_to || packer.name;
+          updated.assigned_to_id = updated.assigned_to_id || packer.id;
+          updated.wc_sync_status = 'processing';
+          break;
+
+        default:
+          return { status: 400, jsonBody: { error: `Unknown action: ${action}` } };
+      }
+
+      // Persist state change immediately
+      const { resource: saved } = await ordersContainer.items.upsert(updated);
+
+      // If 'complete', run Step 1 (DHL) -> Step 2 (WooCommerce) with live Cosmos patches
+      if (action === 'complete') {
+        try {
+          await processCompletedOrder(saved, {
+            dhlOptions: { productCode: saved.dhl_product_code || '102' },
+            markCompleted: true,
+            onProgress: async (patch) => {
+              const ops = Object.entries(patch).map(([key, value]) => ({
+                op: 'set',
+                path: `/${key}`,
+                value,
+              }));
+              await ordersContainer.item(docId, docId).patch(ops);
+            },
+          });
+        } catch (pipelineErr) {
+          context.error(`Order #${docId} DHL/WooCommerce pipeline failed:`, pipelineErr);
+          // Error details are already patched onto the Cosmos document by processCompletedOrder
+        }
+
+        const { resource: finalDoc } = await ordersContainer.item(docId, docId).read();
+        return { status: 200, jsonBody: finalDoc };
+      }
+
+      return { status: 200, jsonBody: saved };
+    } catch (err) {
+      context.error('Error in /api/orders:', err);
+      return {
+        status: err.code === 404 ? 404 : 500,
+        jsonBody: { error: err.message || 'Internal server error' },
+      };
+    }
   },
-  timeoutMs: 15000,
-};
+});
 
-function assertConfig({ requireWooCommerce = false } = {}) {
-  if (!CONFIG.dhlClientKey) {
-    const missingVar = isSandbox ? 'DHL_CLIENT_KEY_TEST' : 'DHL_CLIENT_KEY';
-    throw new Error(`Missing ${missingVar} environment variable.`);
-  }
-  if (!CONFIG.dhlCustomerNumber) {
-    throw new Error('Missing DHL_CUSTOMER_NUMBER environment variable.');
-  }
-  if (requireWooCommerce && (!CONFIG.wcConsumerKey || !CONFIG.wcConsumerSecret)) {
-    throw new Error('Missing WC_CONSUMER_KEY or WC_CONSUMER_SECRET environment variables.');
-  }
-}
+// ==============================================================================
+// 2. GET /api/orders/history
+// ==============================================================================
+app.http('ordersHistory', {
+  methods: ['GET'],
+  authLevel: 'anonymous',
+  route: 'orders/history',
+  handler: async (request, context) => {
+    try {
+      const { historyContainer } = getContainers();
+      const pageSize = Math.min(200, Math.max(1, Number(request.query.get('pageSize') || 50)));
+      const continuation = request.query.get('continuation') || undefined;
 
-function splitStreetAndNumber(addressLine) {
-  const clean = String(addressLine || '').trim();
-  const match = clean.match(/^(.*?)\s+(\d+\s*[a-zA-Z0-9\-\/]*)$/);
-  if (match) {
-    return { street: match[1].trim(), streetNumber: match[2].trim() };
-  }
-  return { street: clean || 'Okänd gata', streetNumber: '1' };
-}
+      const iterator = historyContainer.items.query(
+        'SELECT * FROM c WHERE IS_DEFINED(c.order_id) ORDER BY c._ts DESC',
+        { maxItemCount: pageSize, continuationToken: continuation }
+      );
 
-function calculateTotalWeightKg(items = []) {
-  const sum = items.reduce((acc, it) => {
-    const qty = Number(it.quantity_to_pack || it.quantity || 1);
-    const weight = Number(it.actual_weight_kg ?? it.weight_kg ?? 0);
-    return acc + (weight > 0 ? weight : 0.5 * qty);
-  }, 0);
-  return Math.max(0.5, Number(sum.toFixed(2)));
-}
-
-function buildDhlShipmentPayload(order, options = {}) {
-  const {
-    productCode = order.dhl_product_code || '103', // "103" = DHL Service Point, "102" = DHL Paket
-    servicePointId = order.service_point_id || null,
-    totalWeightKg = calculateTotalWeightKg(order.items),
-  } = options;
-
-  const { street, streetNumber } = splitStreetAndNumber(order.shipping_address_1);
-  const cleanPostcode = String(order.shipping_postcode || '').replace(/\s+/g, '');
-
-  const parties = [
-    {
-      id: CONFIG.dhlCustomerNumber,
-      type: 'Consignor',
-      name: CONFIG.consignor.name,
-      contactName: CONFIG.consignor.contactName,
-      address: {
-        street: CONFIG.consignor.street,
-        streetNumber: CONFIG.consignor.streetNumber,
-        cityName: CONFIG.consignor.cityName,
-        postalCode: CONFIG.consignor.postalCode,
-        countryCode: CONFIG.consignor.countryCode,
-      },
-      phone: CONFIG.consignor.phone,
-      email: CONFIG.consignor.email,
-    },
-    {
-      type: 'Consignee',
-      name: order.recipient_name || 'Kund',
-      contactName: order.recipient_name || 'Kund',
-      address: {
-        street,
-        streetNumber,
-        cityName: order.shipping_city || '',
-        postalCode: cleanPostcode,
-        countryCode: order.shipping_country || 'SE',
-      },
-      phone: order.recipient_phone || '',
-      email: order.customer_email || '',
-    },
-  ];
-
-  if (productCode === '103' && servicePointId) {
-    parties.push({
-      type: 'AccessPoint',
-      dhlNetworkId: String(servicePointId),
-      subType: 'ParcelShop',
-    });
-  }
-
-  return {
-    shipment: {
-      id: String(order.order_number || order.order_id || order.id),
-      productCode,
-      shippingDate: new Date().toISOString(),
-      totalNumberOfPieces: 1,
-      totalWeight: totalWeightKg,
-      goodsDescription: 'Charkuterier / Livsmedel',
-      payerCode: {
-        code: 'S',
-      },
-      parties,
-      pieces: [
-        {
-          packageType: 'PC',
-          numberOfPieces: 1,
-          weight: totalWeightKg,
-          length: 30,
-          width: 20,
-          height: 15,
+      const page = await iterator.fetchNext();
+      return {
+        status: 200,
+        jsonBody: {
+          orders: page.resources || [],
+          continuation: page.continuationToken || null,
         },
-      ],
-    },
-    options: {
-      label: true,
-      shipmentList: false,
-      shipmentListType: 'Consignee',
-      waybill: false,
-      guarantee: false,
-      returnLabel: false,
-      licensePlateBarCode: 'GS1',
-      pageOptions: {
-        pageType: 'Label',
-        outputType: 'PDF',
-        marginLeft: 0,
-        marginTop: 0,
-        padding: 0,
-        paddingTop: 0,
-      },
-      qrCode: false,
-    },
-  };
-}
-
-function extractBase64Pdf(node) {
-  const directMatch =
-    node?.documents?.[0]?.data ||
-    node?.labels?.[0]?.data ||
-    node?.shipmentDocuments?.[0]?.labels?.[0]?.data ||
-    node?.printDocuments?.[0]?.data;
-
-  if (typeof directMatch === 'string' && directMatch.startsWith('JVBERi0')) {
-    return directMatch;
-  }
-
-  if (typeof node === 'string' && node.startsWith('JVBERi0')) {
-    return node;
-  }
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      const found = extractBase64Pdf(item);
-      if (found) return found;
+      };
+    } catch (err) {
+      // If 'history' container hasn't been created yet, return an empty list instead of 404
+      if (err.code === 404) {
+        return { status: 200, jsonBody: { orders: [], continuation: null } };
+      }
+      context.error('Error in /api/orders/history:', err);
+      return { status: 500, jsonBody: { error: err.message } };
     }
-  } else if (node && typeof node === 'object') {
-    for (const value of Object.values(node)) {
-      const found = extractBase64Pdf(value);
-      if (found) return found;
+  },
+});
+
+// ==============================================================================
+// 3. POST /api/orders/import
+// ==============================================================================
+app.http('ordersImport', {
+  methods: ['POST'],
+  authLevel: 'anonymous',
+  route: 'orders/import',
+  handler: async (request, context) => {
+    try {
+      const { ordersContainer } = getContainers();
+      const rows = await request.json();
+      if (!Array.isArray(rows)) {
+        return { status: 400, jsonBody: { error: 'Expected JSON array.' } };
+      }
+
+      let created = 0;
+      let skipped = 0;
+      const errors = [];
+
+      for (const row of rows) {
+        const oid = String(row.id ?? row.order_id ?? '');
+        if (!oid) continue;
+        try {
+          await ordersContainer.items.create({
+            ...row,
+            id: oid,
+            status: 'to_pack',
+            assigned_to: null,
+          });
+          created++;
+        } catch (err) {
+          if (err.code === 409) {
+            skipped++;
+          } else {
+            errors.push({ id: oid, error: err.message });
+          }
+        }
+      }
+
+      return { status: 200, jsonBody: { created, skipped, errors } };
+    } catch (err) {
+      context.error('Error in /api/orders/import:', err);
+      return { status: 500, jsonBody: { error: err.message } };
     }
-  }
-
-  return null;
-}
-
-/**
- * Step 1: Calls DHL Print API (`POST /print/printdocuments`) to book shipping & generate label PDF.
- */
-async function createDhlShipmentAndLabel(order, options = {}) {
-  assertConfig({ requireWooCommerce: false });
-
-  const endpoint = `${CONFIG.dhlBaseUrl}/print/printdocuments`;
-  const requestBody = buildDhlShipmentPayload(order, options);
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      'client-key': CONFIG.dhlClientKey,
-    },
-    body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(CONFIG.timeoutMs),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(
-      `DHL Print API HTTP error for order #${order.order_number || order.id} (HTTP ${response.status}): ${errorBody}`
-    );
-  }
-
-  const payload = await response.json();
-
-  if (payload?.status && String(payload.status).toLowerCase() === 'error') {
-    const details = payload.validationErrors
-      ? JSON.stringify(payload.validationErrors)
-      : payload.errorMessage || JSON.stringify(payload);
-    throw new Error(`DHL rejected shipment for order #${order.order_number || order.id}: ${details}`);
-  }
-
-  const base64Pdf = extractBase64Pdf(payload);
-  if (!base64Pdf) {
-    throw new Error(
-      `No Base64 PDF string found in DHL response for #${order.order_number || order.id}: ` +
-        JSON.stringify(payload).slice(0, 500)
-    );
-  }
-
-  const pdfBuffer = Buffer.from(base64Pdf, 'base64');
-  if (pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-    throw new Error(`Decoded data for order #${order.order_number || order.id} is not a valid PDF file.`);
-  }
-
-  const trackingNumber =
-    payload?.shipmentId ||
-    payload?.shipments?.[0]?.id ||
-    payload?.documents?.[0]?.shipmentId ||
-    String(order.order_number || order.id);
-
-  return {
-    trackingNumber: String(trackingNumber),
-    base64Pdf,
-    pdfBuffer,
-    rawResponse: payload,
-  };
-}
-
-/**
- * Step 2: Syncs tracking_number and completed status to WooCommerce REST API v3.
- */
-async function syncOrderToWooCommerce(wcOrderId, trackingNumber, { markCompleted = true } = {}) {
-  assertConfig({ requireWooCommerce: true });
-
-  const endpoint = `${CONFIG.wcBaseUrl}/wp-json/wc/v3/orders/${encodeURIComponent(wcOrderId)}`;
-  const basicAuthToken = Buffer.from(
-    `${CONFIG.wcConsumerKey}:${CONFIG.wcConsumerSecret}`,
-    'utf8'
-  ).toString('base64');
-
-  const body = {
-    meta_data: [
-      { key: 'tracking_number', value: String(trackingNumber) },
-      { key: '_dhl_tracking_number', value: String(trackingNumber) },
-    ],
-  };
-
-  if (markCompleted) {
-    body.status = 'completed';
-  }
-
-  const response = await fetch(endpoint, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Basic ${basicAuthToken}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(CONFIG.timeoutMs),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(
-      `WooCommerce sync failed for order #${wcOrderId} (HTTP ${response.status}): ${errorBody}`
-    );
-  }
-
-  return response.json();
-}
-
-/**
- * Full completion pipeline for an order:
- *   Step 1: Calling DHL -> Waiting on response -> Shipping booked
- *   Step 2: Sync to WooCommerce -> Updating -> WooCommerce synced
- *
- * Accepts an optional `onProgress(patch)` callback so your API handler can persist live
- * step updates (`api_process`, `api_log`) to Cosmos DB while the pipeline runs.
- */
-async function processCompletedOrder(order, { dhlOptions = {}, markCompleted = true, onProgress } = {}) {
-  const wcOrderId = String(order.order_id ?? order.id);
-  const now = () => new Date().toISOString();
-
-  const state = {
-    api_process: {
-      step: 1,
-      dhl: { status: 'calling', message: '1. Calling DHL — Waiting on response...', updated_at: now() },
-      woocommerce: { status: 'pending', message: '2. Sync to WooCommerce — Waiting...', updated_at: now() },
-    },
-    api_log: [
-      { ts: now(), step: 1, stage: 'Calling DHL', state: 'running', text: '1. Calling DHL → Waiting on response...' },
-    ],
-  };
-
-  const emit = async (patch = {}) => {
-    if (typeof onProgress === 'function') {
-      await onProgress({
-        ...patch,
-        api_process: JSON.parse(JSON.stringify(state.api_process)),
-        api_log: [...state.api_log],
-      });
-    }
-  };
-
-  await emit();
-
-  // --- STEP 1: DHL ---
-  let dhlResult;
-  try {
-    dhlResult = await createDhlShipmentAndLabel(order, dhlOptions);
-    state.api_process.dhl = {
-      status: 'booked',
-      message: `1. Calling DHL — Shipping booked (${dhlResult.trackingNumber})`,
-      tracking_number: dhlResult.trackingNumber,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 1,
-      stage: 'Calling DHL',
-      state: 'done',
-      text: `1. Calling DHL → Shipping booked (${dhlResult.trackingNumber})`,
-    });
-  } catch (err) {
-    state.api_process.dhl = {
-      status: 'failed',
-      message: `1. Calling DHL — Failed: ${err.message}`,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 1,
-      stage: 'Calling DHL',
-      state: 'error',
-      text: `1. Calling DHL → Failed: ${err.message}`,
-    });
-    await emit({
-      wc_sync_status: 'failed',
-      wc_sync_error: err.message,
-    });
-    throw err;
-  }
-
-  // --- STEP 2: WOOCOMMERCE ---
-  state.api_process.step = 2;
-  state.api_process.woocommerce = {
-    status: 'updating',
-    message: '2. Sync to WooCommerce — Updating...',
-    updated_at: now(),
-  };
-  state.api_log.push({
-    ts: now(),
-    step: 2,
-    stage: 'Sync to WooCommerce',
-    state: 'running',
-    text: '2. Sync to WooCommerce → Updating...',
-  });
-
-  await emit({
-    tracking_number: dhlResult.trackingNumber,
-    label_base64: dhlResult.base64Pdf,
-    wc_sync_status: 'processing',
-  });
-
-  try {
-    await syncOrderToWooCommerce(wcOrderId, dhlResult.trackingNumber, { markCompleted });
-    state.api_process.woocommerce = {
-      status: 'synced',
-      message: '2. Sync to WooCommerce — WooCommerce synced',
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 2,
-      stage: 'Sync to WooCommerce',
-      state: 'done',
-      text: '2. Sync to WooCommerce → WooCommerce synced',
-    });
-
-    await emit({
-      tracking_number: dhlResult.trackingNumber,
-      label_base64: dhlResult.base64Pdf,
-      wc_sync_status: 'succeeded',
-      wc_sync_error: null,
-    });
-  } catch (err) {
-    state.api_process.woocommerce = {
-      status: 'failed',
-      message: `2. Sync to WooCommerce — Failed: ${err.message}`,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 2,
-      stage: 'Sync to WooCommerce',
-      state: 'error',
-      text: `2. Sync to WooCommerce → Failed: ${err.message}`,
-    });
-
-    await emit({
-      tracking_number: dhlResult.trackingNumber,
-      label_base64: dhlResult.base64Pdf,
-      wc_sync_status: 'failed',
-      wc_sync_error: err.message,
-    });
-    throw err;
-  }
-
-  return {
-    wcOrderId,
-    trackingNumber: dhlResult.trackingNumber,
-    base64Pdf: dhlResult.base64Pdf,
-    pdfBuffer: dhlResult.pdfBuffer,
-    api_process: state.api_process,
-    api_log: state.api_log,
-  };
-}
-
-module.exports = {
-  buildDhlShipmentPayload,
-  createDhlShipmentAndLabel,
-  syncOrderToWooCommerce,
-  processCompletedOrder,
-};
+  },
+});
