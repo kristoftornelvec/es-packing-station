@@ -67,24 +67,33 @@ function calculateTotalWeightKg(items = []) {
 }
 
 function buildDhlShipmentPayload(order, options = {}) {
-  const {
-    productCode = order.dhl_product_code || '103', // "103" = DHL Service Point, "102" = DHL Paket
-    servicePointId = order.service_point_id || null,
-    totalWeightKg = calculateTotalWeightKg(order.items),
-  } = options;
+  const countryCode = String(order.shipping_country || '').trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(countryCode)) {
+    throw new Error(`Order #${order.order_number || order.id} is missing a valid 2-letter shipping_country.`);
+  }
 
-  const { street, streetNumber } = splitStreetAndNumber(order.shipping_address_1);
+  const servicePointId = options.servicePointId ?? order.service_point_id ?? null;
+  const isDomestic = countryCode === 'SE';
+
+  const defaultProductCode = isDomestic
+    ? (servicePointId ? '103' : '102')
+    : (process.env.DHL_EU_PRODUCT_CODE || '202');
+
+  const productCode = String(options.productCode || order.dhl_product_code || defaultProductCode);
+  const totalWeightKg = options.totalWeightKg ?? calculateTotalWeightKg(order.items);
+
   const cleanPostcode = String(order.shipping_postcode || '').replace(/\s+/g, '');
+  const streetFull = String(order.shipping_address_1 || '').trim() || 'Okänd gata 1';
+  const senderStreetFull = `${CONFIG.consignor.street} ${CONFIG.consignor.streetNumber}`.trim();
 
   const parties = [
     {
       id: CONFIG.dhlCustomerNumber,
       type: 'Consignor',
       name: CONFIG.consignor.name,
-      contactName: CONFIG.consignor.contactName,
+      references: [String(order.order_number || order.order_id || order.id)],
       address: {
-        street: CONFIG.consignor.street,
-        streetNumber: CONFIG.consignor.streetNumber,
+        street: senderStreetFull,
         cityName: CONFIG.consignor.cityName,
         postalCode: CONFIG.consignor.postalCode,
         countryCode: CONFIG.consignor.countryCode,
@@ -95,51 +104,46 @@ function buildDhlShipmentPayload(order, options = {}) {
     {
       type: 'Consignee',
       name: order.recipient_name || 'Kund',
-      contactName: order.recipient_name || 'Kund',
       address: {
-        street,
-        streetNumber,
+        street: streetFull,
         cityName: order.shipping_city || '',
         postalCode: cleanPostcode,
-        countryCode: order.shipping_country || 'SE',
+        countryCode,
       },
-      phone: order.recipient_phone || '',
       email: order.customer_email || '',
+      phone: order.recipient_phone || '',
     },
   ];
 
   if (productCode === '103' && servicePointId) {
     parties.push({
+      id: String(servicePointId),
       type: 'AccessPoint',
-      dhlNetworkId: String(servicePointId),
-      subType: 'ParcelShop',
     });
   }
 
   return {
-    shipment: {
-      id: String(order.order_number || order.order_id || order.id),
-      productCode,
-      shippingDate: new Date().toISOString(),
-      totalNumberOfPieces: 1,
-      totalWeight: totalWeightKg,
-      goodsDescription: 'Charkuterier / Livsmedel',
-      payerCode: {
-        code: 'S',
-      },
-      parties,
-      pieces: [
-        {
-		  id: '1',
-          packageType: 'PC',
-          numberOfPieces: 1,
-          weight: totalWeightKg,
-          length: 30,
-          width: 20,
-          height: 15,
-        },
-      ],
+    id: '',
+    productCode,
+    shippingDate: new Date().toISOString().slice(0, 10),
+    totalNumberOfPieces: 1,
+    totalWeight: totalWeightKg,
+    payerCode: {
+      code: '1',
+      location: '',
     },
+    parties,
+    pieces: [
+      {
+        id: [''],
+        packageType: 'PK',
+        numberOfPieces: 1,
+        weight: totalWeightKg,
+        length: 30,
+        width: 20,
+        height: 15,
+      },
+    ],
     options: {
       label: true,
       shipmentList: false,
