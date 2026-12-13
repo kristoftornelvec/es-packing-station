@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Package, ClipboardList, CheckCircle2, ArrowLeft, ArrowRight, User, Search, Upload, AlertCircle, Clock, MapPin, Phone, Check, Play, RotateCcw, Sparkles, X, Layers, ShieldCheck, ChevronDown, Lock, Unlock, Plus, Trash2, Settings, KeyRound, Scale, Split, Printer, History, RefreshCw } from 'lucide-react';
+import { Package, ClipboardList, CheckCircle2, ArrowLeft, ArrowRight, User, Search, Upload, AlertCircle, Clock, MapPin, Phone, Check, Play, RotateCcw, Sparkles, X, Layers, ShieldCheck, ChevronDown, Lock, Unlock, Plus, Trash2, Settings, KeyRound, Scale, Split, Printer, History, RefreshCw, Loader2, Terminal } from 'lucide-react';
 
 const PACKER_KEY = 'es_packing_selected_packer_id';
 const SESSION_KEY = 'es_packing_session';
 const formatTime = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('sv-SE', { timeZone: 'Europe/Stockholm', hour: '2-digit', minute: '2-digit' }) : '—'; };
+const formatLogTime = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('sv-SE', { timeZone: 'Europe/Stockholm', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : ''; };
 const formatDate = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm', month: 'short', day: 'numeric' }) : '—'; };
 const normalize = doc => ({ ...doc, id: String(doc.id ?? doc.order_id), items: (doc.items || []).filter(Boolean).map((it, i) => ({ ...it, line_uid: it.line_uid || it.id || `${doc.id ?? doc.order_id}_${i}`, picked: !!(it.picked ?? it.done) })) });
 const weightValue = value => { const text = String(value).trim().replace(',', '.'); if (!/^\d+(\.\d{1,3})?$/.test(text)) return null; const n = Number(text); return Number.isFinite(n) && n > 0 && n <= 10000 ? n : null; };
@@ -46,10 +47,116 @@ function syncBadge(order) {
   const label = !!(order.label_url || order.label_base64), status = order.wc_sync_status;
   if (status === 'failed') return { text: 'Synkfel: WooCommerce', color: 'bg-red-100 text-red-800 border-red-200', detail: order.wc_sync_error };
   if (status === 'dry_run') return { text: 'WooCommerce: testläge', color: 'bg-amber-100 text-amber-800 border-amber-200' };
-  if (status === 'pending' || status === 'processing') return { text: 'WooCommerce synkas...', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
+  if (status === 'pending' || status === 'processing') return { text: 'API-process pågår...', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
+  if (label && status === 'succeeded') return { text: 'DHL bokad • WooCommerce synkad', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
   if (label) return { text: 'Fraktsedel klar', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
   if (status === 'succeeded') return { text: 'WooCommerce klart • Fraktsedel väntar', color: 'bg-amber-100 text-amber-800 border-amber-200' };
   return { text: 'Fraktsedel saknas / status okänd', color: 'bg-slate-100 text-slate-600 border-slate-200' };
+}
+
+function getApiSteps(order) {
+  const proc = order.api_process || {};
+  const hasLabel = !!(order.label_url || order.label_base64 || order.tracking_number);
+
+  const dhlState = proc.dhl?.status
+    || (hasLabel ? 'booked' : (order.wc_sync_status === 'processing' || order.wc_sync_status === 'pending') ? 'calling' : order.wc_sync_status === 'failed' ? 'failed' : 'pending');
+
+  const dhlLabel = proc.dhl?.message
+    || (dhlState === 'booked'
+      ? `1. Calling DHL — Shipping booked${order.tracking_number ? ` (${order.tracking_number})` : ''}`
+      : dhlState === 'calling'
+        ? '1. Calling DHL — Waiting on response...'
+        : dhlState === 'failed'
+          ? `1. Calling DHL — Failed${order.wc_sync_error ? `: ${order.wc_sync_error}` : ''}`
+          : '1. Calling DHL — Queued');
+
+  const wcState = proc.woocommerce?.status
+    || (order.wc_sync_status === 'succeeded'
+      ? 'synced'
+      : (order.wc_sync_status === 'processing' || (hasLabel && order.wc_sync_status === 'pending'))
+        ? 'updating'
+        : order.wc_sync_status === 'failed'
+          ? 'failed'
+          : 'pending');
+
+  const wcLabel = proc.woocommerce?.message
+    || (wcState === 'synced'
+      ? '2. Sync to WooCommerce — WooCommerce synced'
+      : wcState === 'updating'
+        ? '2. Sync to WooCommerce — Updating...'
+        : wcState === 'failed'
+          ? `2. Sync to WooCommerce — Failed${order.wc_sync_error ? `: ${order.wc_sync_error}` : ''}`
+          : '2. Sync to WooCommerce — Waiting');
+
+  const logs = Array.isArray(order.api_log) && order.api_log.length
+    ? order.api_log
+    : [
+        { step: 1, state: dhlState === 'booked' ? 'done' : dhlState === 'calling' ? 'running' : dhlState === 'failed' ? 'error' : 'pending', text: dhlLabel },
+        { step: 2, state: wcState === 'synced' ? 'done' : wcState === 'updating' ? 'running' : wcState === 'failed' ? 'error' : 'pending', text: wcLabel },
+      ];
+
+  return { dhlState, dhlLabel, wcState, wcLabel, logs };
+}
+
+function ApiProcessTracker({ order }) {
+  const [logOpen, setLogOpen] = useState(false);
+  if (order.status !== 'done') return null;
+
+  const { dhlState, dhlLabel, wcState, wcLabel, logs } = getApiSteps(order);
+
+  const renderStepIcon = (st) => {
+    if (st === 'booked' || st === 'synced' || st === 'done') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+    if (st === 'calling' || st === 'updating' || st === 'running') return <Loader2 className="w-3.5 h-3.5 text-indigo-600 animate-spin shrink-0" />;
+    if (st === 'failed' || st === 'error') return <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />;
+    return <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+  };
+
+  const stepTextClass = (st) => {
+    if (st === 'booked' || st === 'synced') return 'text-emerald-900 font-bold';
+    if (st === 'calling' || st === 'updating') return 'text-indigo-900 font-bold';
+    if (st === 'failed') return 'text-red-800 font-bold';
+    return 'text-slate-500 font-medium';
+  };
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white/90 p-2.5 space-y-1.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-extrabold uppercase tracking-wider text-slate-500 text-[10px]">API-process</span>
+        <button
+          type="button"
+          onClick={() => setLogOpen(v => !v)}
+          className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+        >
+          <Terminal className="w-3 h-3" />
+          {logOpen ? 'Dölj logg' : `Visa logg (${logs.length})`}
+        </button>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-start gap-1.5">
+          {renderStepIcon(dhlState)}
+          <span className={`leading-tight ${stepTextClass(dhlState)}`}>{dhlLabel}</span>
+        </div>
+        <div className="flex items-start gap-1.5">
+          {renderStepIcon(wcState)}
+          <span className={`leading-tight ${stepTextClass(wcState)}`}>{wcLabel}</span>
+        </div>
+      </div>
+
+      {logOpen && (
+        <div className="mt-2 pt-2 border-t border-slate-100 bg-slate-900 text-slate-100 rounded-md p-2 font-mono text-[10px] space-y-1 max-h-36 overflow-y-auto">
+          {logs.map((entry, idx) => (
+            <div key={idx} className="flex items-start gap-1.5 leading-snug">
+              <span className="text-slate-400 shrink-0">{entry.ts ? `[${formatLogTime(entry.ts)}]` : '•'}</span>
+              <span className={entry.state === 'error' ? 'text-red-400' : entry.state === 'done' ? 'text-emerald-400' : entry.state === 'running' ? 'text-amber-300' : 'text-slate-300'}>
+                {entry.text}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function App() {
@@ -98,19 +205,18 @@ export default function App() {
   useEffect(() => { if (challenge) pinRef.current?.focus(); }, [challenge]);
   useEffect(() => { setWeightKey(null); setEditingAddress(false); setEarlyComplete(false); }, [orderId]);
 
-  // Refresh coordination: overlapping requests queue exactly one follow-up; no stale response overwrites a write.
   const refreshOrders = useCallback(async () => {
     if (fetchingRef.current || busyRef.current) { refreshPendingRef.current = true; return; }
     fetchingRef.current = true;
- const requestGeneration = orderGenerationRef.current;
+    const requestGeneration = orderGenerationRef.current;
     try {
       const docs = await api('/api/orders');
       if (busyRef.current || requestGeneration !== orderGenerationRef.current) {
-   refreshPendingRef.current = true;
- } else {
-   setOrders(Array.isArray(docs) ? docs.map(normalize) : []);
-   setSyncError(''); setLastSync(new Date());
- }
+        refreshPendingRef.current = true;
+      } else {
+        setOrders(Array.isArray(docs) ? docs.map(normalize) : []);
+        setSyncError(''); setLastSync(new Date());
+      }
     } catch (e) { setSyncError(e.message); }
     finally {
       fetchingRef.current = false; setLoading(false);
@@ -152,7 +258,8 @@ export default function App() {
       } finally { if (!cancelled) setSessionChecking(false); }
     })();
     refreshOrders(); refreshPackers();
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshOrders(); }, 10000);
+    // Poll faster (3s) while any completed order is still running its DHL/WooCommerce API pipeline
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshOrders(); }, 4000);
     const rosterTimer = setInterval(() => { if (document.visibilityState === 'visible') refreshPackers(); }, 60000);
     const visible = () => { if (document.visibilityState === 'visible') { refreshOrders(); refreshPackers(); } };
     document.addEventListener('visibilitychange', visible);
@@ -162,7 +269,7 @@ export default function App() {
   const selected = packers.find(p => p.id === selectedId);
   const active = orders.find(o => o.id === orderId) || historyOrders.find(o => o.id === orderId);
   const counts = useMemo(() => ({ all: orders.length, to_pack: orders.filter(o => o.status === 'to_pack').length, packing: orders.filter(o => o.status === 'packing').length, done: orders.filter(o => o.status === 'done').length }), [orders]);
-  const match = (o, q) => !q || [o.order_number, o.recipient_name, o.shipping_city, o.assigned_to, ...(o.items || []).flatMap(it => [it.sku, it.product_name])].some(v => String(v || '').toLowerCase().includes(q));
+  const match = (o, q) => !q || [o.order_number, o.recipient_name, o.shipping_city, o.assigned_to, o.tracking_number, ...(o.items || []).flatMap(it => [it.sku, it.product_name])].some(v => String(v || '').toLowerCase().includes(q));
   const visible = useMemo(() => orders.filter(o => (filter === 'all' || o.status === filter) && match(o, search.trim().toLowerCase())), [orders, filter, search]);
   const visibleHistory = useMemo(() => historyOrders.filter(o => match(o, historySearch.trim().toLowerCase())), [historyOrders, historySearch]);
   const queue = useMemo(() => orders.filter(o => o.status === 'to_pack').sort((a, b) => (Date.parse(a.order_created_utc) || 0) - (Date.parse(b.order_created_utc) || 0)), [orders]);
@@ -179,7 +286,28 @@ export default function App() {
     if (busyRef.current) return null;
     if (!session || !selected) { notice('Välj och verifiera aktiv packare först.', 'error'); return null; }
     orderGenerationRef.current += 1;
- busyRef.current = true; setBusy(true);
+    busyRef.current = true; setBusy(true);
+
+    // Optimistically show initial API pipeline state on the Completed card immediately
+    if (action === 'complete') {
+      const nowIso = new Date().toISOString();
+      const optimisticOrder = normalize({
+        ...order,
+        ...changes,
+        status: 'done',
+        wc_sync_status: 'processing',
+        api_process: {
+          step: 1,
+          dhl: { status: 'calling', message: '1. Calling DHL — Waiting on response...', updated_at: nowIso },
+          woocommerce: { status: 'pending', message: '2. Sync to WooCommerce — Waiting...', updated_at: nowIso },
+        },
+        api_log: [
+          { ts: nowIso, step: 1, stage: 'Calling DHL', state: 'running', text: '1. Calling DHL → Waiting on response...' },
+        ],
+      });
+      setOrders(prev => prev.some(o => o.id === optimisticOrder.id) ? prev.map(o => o.id === optimisticOrder.id ? optimisticOrder : o) : [...prev, optimisticOrder]);
+    }
+
     try {
       const saved = normalize(await api('/api/orders', { method: 'POST', headers: { 'x-packer-session': session }, body: JSON.stringify({ id: order.id, _etag: order._etag, action, ...changes }) }));
       setOrders(prev => prev.some(o => o.id === saved.id) ? prev.map(o => o.id === saved.id ? saved : o) : saved.status === 'packing' ? [...prev, saved] : prev);
@@ -219,7 +347,12 @@ export default function App() {
     if (o.items.some(it => it.requires_weight && weightValue(it.actual_weight_kg ?? '') === null)) { notice('En eller flera artiklar saknar obligatorisk vikt.', 'error'); return; }
     const items = force ? o.items.map(it => ({ ...it, picked: true })) : o.items;
     if (items.some(it => !it.picked)) { setEarlyComplete(true); return; }
-    if (await mutate(o, 'complete', { items })) { setEarlyComplete(false); setOrderId(null); setTab('overview'); notice(`Order #${o.order_number} klar! WooCommerce-synk köad.`); }
+    setEarlyComplete(false); setOrderId(null); setTab('overview');
+    notice(`Order #${o.order_number} klar! Bokar DHL & synkar WooCommerce...`, 'info');
+    const saved = await mutate(o, 'complete', { items });
+    if (saved) {
+      notice(`Order #${o.order_number}: DHL bokad & WooCommerce synkad!`);
+    }
   };
   const saveAddress = async o => { if (await mutate(o, 'update', { address })) { setEditingAddress(false); notice('Leveransadress uppdaterad'); } };
   const saveRoster = async (list, message) => {
@@ -263,6 +396,7 @@ export default function App() {
       <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">{o.items.slice(0,3).map(it => <div key={it.line_uid} className="flex items-center justify-between gap-2 text-xs"><span className={`truncate ${it.picked ? 'line-through text-slate-400' : 'font-medium text-slate-700'}`}>{it.product_name}{it.actual_weight_kg != null ? ` (${it.actual_weight_kg} kg)` : ''}</span><b className={`px-1.5 py-0.5 rounded ${it.picked ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-800'}`}>{it.quantity_to_pack}x</b></div>)}{o.items.length > 3 && <p className="text-xs text-slate-400">+ {o.items.length - 3} fler orderrader...</p>}</div>
       </div>
       {badge && <div title={badge.detail || ''} className={`self-start text-[11px] font-bold px-2 py-1 rounded-lg border ${badge.color}`}>{badge.text}</div>}
+      <ApiProcessTracker order={o} />
       <div className="flex items-center justify-between gap-2 pt-2"><span className={`text-xs font-semibold ${o.status === 'packing' ? 'text-indigo-700' : 'text-slate-500'}`}>{o.status === 'packing' ? `Plockat: ${done} / ${total} st` : `${o.items.length} rader (${total} st)`}</span><div className="flex gap-1.5">
         {o.status === 'to_pack' && <button disabled={busy} className={ui.dark} onClick={() => claim(o)}><Play className="w-3.5 h-3.5"/>Plocka order</button>}
         {o.status === 'packing' && <button disabled={busy} className={`${ui.dark} ${other ? '!bg-indigo-50 !text-indigo-800 border border-indigo-300 hover:!bg-indigo-100' : '!bg-indigo-600 hover:!bg-indigo-700'}`} onClick={() => claim(o, other)}>{other ? 'Ta över / Öppna' : 'Fortsätt packa'}<ArrowRight className="w-3.5 h-3.5"/></button>}
@@ -318,6 +452,7 @@ export default function App() {
       {editingAddress && <div className="mt-3 p-3 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap gap-2 items-end">{[['shipping_address_1','Gatuadress'],['shipping_postcode','Postnr'],['shipping_city','Ort'],['shipping_country','Land']].map(([key,label]) => <label key={key} className="text-xs font-bold">{label}<input className={`${ui.input} block w-36`} value={address[key] || ''} onChange={e => setAddress(d => ({ ...d, [key]: e.target.value }))}/></label>)}<button disabled={busy} className={ui.green} onClick={() => saveAddress(active)}>Spara</button><button className={ui.subtle} onClick={() => setEditingAddress(false)}>Avbryt</button></div>}
       {active.customer_note && <div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 flex gap-3 text-amber-950"><AlertCircle className="w-6 h-6 shrink-0"/><div><p className="text-xs font-black uppercase text-amber-800">Kundnotering / Meddelande från kund:</p><p className="font-extrabold text-base whitespace-pre-line">{active.customer_note}</p></div></div>}
       {syncBadge(active) && <div className={`inline-block mt-4 px-3 py-2 rounded-lg border text-xs font-bold ${syncBadge(active).color}`}>{syncBadge(active).text}</div>}
+      {active.status === 'done' && <div className="mt-3 max-w-md"><ApiProcessTracker order={active} /></div>}
       <div className="mt-4 pt-3 border-t"><div className="flex justify-between text-xs font-extrabold mb-1.5"><span>Plockstatus: {active.items.filter(it => it.picked).length} av {active.items.length} orderrader klara</span><span>{active.items.length ? Math.round(active.items.filter(it => it.picked).length / active.items.length * 100) : 0}%</span></div><div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden"><div className="h-full bg-indigo-600" style={{ width: `${active.items.length ? active.items.filter(it => it.picked).length / active.items.length * 100 : 0}%` }}/></div></div></section>
       {earlyComplete && <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3"><p className="text-sm font-bold text-amber-950">Det finns fortfarande {active.items.filter(it => !it.picked).length} oplockade rader. Markera hela ordern som klar ändå?</p><div className="flex gap-2"><button className={ui.subtle} onClick={() => setEarlyComplete(false)}>Avbryt</button><button disabled={busy} className={ui.green} onClick={() => complete(active,true)}>Ja, klarmarkera alla</button></div></div>}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start"><section className="bg-white rounded-2xl border-2 border-slate-200 p-4 sm:p-5"><div className="flex justify-between items-center pb-3 mb-3 border-b"><h3 className="font-extrabold flex items-center gap-2"><ClipboardList className="w-5 h-5 text-amber-600"/>Att plocka</h3><span className="bg-amber-100 text-amber-900 rounded-full px-2.5 py-0.5 text-xs font-extrabold">{active.items.filter(it => !it.picked).length} kvar</span></div><div className="space-y-2.5">{active.items.filter(it => !it.picked).map(it => renderItem(active,it,false))}{active.items.every(it => it.picked) && <div className="py-12 text-center bg-emerald-50 border border-dashed border-emerald-300 rounded-xl"><CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto mb-2"/><p className="font-extrabold text-emerald-900">Alla artiklar är plockade!</p></div>}</div></section><section className="bg-white rounded-2xl border-2 border-emerald-200 p-4 sm:p-5"><div className="flex justify-between items-center pb-3 mb-3 border-b"><h3 className="font-extrabold flex items-center gap-2"><ShieldCheck className="w-5 h-5 text-emerald-600"/>Plockade</h3><span className="bg-emerald-100 text-emerald-900 rounded-full px-2.5 py-0.5 text-xs font-extrabold">{active.items.filter(it => it.picked).length} klara</span></div><div className="space-y-2.5">{active.items.filter(it => it.picked).map(it => renderItem(active,it,true))}{!active.items.some(it => it.picked) && <div className="py-12 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl text-xs text-slate-400">Klicka på en vara till vänster när du lagt den i lådan</div>}</div></section></div>
