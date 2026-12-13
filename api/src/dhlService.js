@@ -248,13 +248,16 @@ async function createDhlShipmentAndLabel(order, options = {}) {
 }
 
 async function syncOrderToWooCommerce(wcOrderId, trackingNumber, { markCompleted = true } = {}) {
+  if (String(process.env.WC_DRY_RUN ?? 'true').toLowerCase() !== 'false') {
+    return { dryRun: true, wcOrderId, trackingNumber };
+  }
+
   assertConfig({ requireWooCommerce: true });
 
-  const endpoint = `${CONFIG.wcBaseUrl}/wp-json/wc/v3/orders/${encodeURIComponent(wcOrderId)}`;
-  const basicAuthToken = Buffer.from(
-    `${CONFIG.wcConsumerKey}:${CONFIG.wcConsumerSecret}`,
-    'utf8'
-  ).toString('base64');
+  const endpoint =
+    `${CONFIG.wcBaseUrl}/wp-json/wc/v3/orders/${encodeURIComponent(wcOrderId)}` +
+    `?consumer_key=${encodeURIComponent(CONFIG.wcConsumerKey)}` +
+    `&consumer_secret=${encodeURIComponent(CONFIG.wcConsumerSecret)}`;
 
   const body = {
     meta_data: [
@@ -270,7 +273,6 @@ async function syncOrderToWooCommerce(wcOrderId, trackingNumber, { markCompleted
   const response = await fetch(endpoint, {
     method: 'PUT',
     headers: {
-      Authorization: `Basic ${basicAuthToken}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
