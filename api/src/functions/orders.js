@@ -4,6 +4,7 @@ const { CosmosClient } = require('@azure/cosmos');
 const crypto = require('node:crypto');
 let cosmos;
 const container = () => (cosmos ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING)).database('packing_db').container('orders');
+const historyContainer = () => (cosmos ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING)).database('packing_db').container('history');
 const reply = (status, jsonBody) => ({ status, jsonBody });
 const now = () => new Date().toISOString();
 // Stockholm midnight expressed in UTC (handles DST using Intl rather than assuming a fixed offset).
@@ -75,16 +76,20 @@ app.http('getOrders', { methods: ['GET'], authLevel: 'anonymous', route: 'orders
   } catch (e) { return failure(ctx, e, 'getOrders'); }
 }});
 // History is admin-only, paged using a continuation token to avoid unbounded fetchAll and huge RU costs.
+// History reads archived orders from the separate Cosmos DB history container.
+// The frontend's GET /api/orders/history API contract remains unchanged.
 app.http('getOrderHistory', { methods: ['GET'], authLevel: 'anonymous', route: 'orders/history', handler: async (req, ctx) => {
-  const a = auth(req, true); if (a.error) return a.error;
-  try {
-    const cutoff = stockholmDayStartUtc();
-    const size = Math.min(100, Math.max(1, Number(req.query.get('pageSize') || 50)));
-    const continuation = req.query.get('continuation') || undefined;
-    const iterator = container().items.query({ query: `SELECT * FROM c WHERE c.status = 'done' AND (NOT IS_DEFINED(c.completed_at_utc) OR c.completed_at_utc < @cutoff) ORDER BY c.completed_at_utc DESC`, parameters: [{ name: '@cutoff', value: cutoff }] }, { maxItemCount: size, continuationToken: continuation });
-    const page = await iterator.fetchNext();
-    return reply(200, { orders: (page.resources || []).map(normalizeLines), continuation: page.continuationToken || null });
-  } catch (e) { return failure(ctx, e, 'getOrderHistory'); }
+ const a = auth(req, true); if (a.error) return a.error;
+ try {
+  const rawSize = Number(req.query.get('pageSize') || 50);
+  const size = Number.isFinite(rawSize) ? Math.min(100, Math.max(1, Math.floor(rawSize))) : 50;
+  const continuation = req.query.get('continuation') || undefined;
+  const iterator = historyContainer().items.query({
+   query: "SELECT * FROM c WHERE c.status = 'done' ORDER BY c.completed_at_utc DESC"
+  }, { maxItemCount: size, continuationToken: continuation });
+  const page = await iterator.fetchNext();
+  return reply(200, { orders: (page.resources || []).map(normalizeLines), continuation: page.continuationToken || null });
+ } catch (e) { return failure(ctx, e, 'getOrderHistory'); }
 }});
 app.http('importOrders', { methods: ['POST'], authLevel: 'anonymous', route: 'orders/import', handler: async (req, ctx) => {
   const a = auth(req, true); if (a.error) return a.error;
