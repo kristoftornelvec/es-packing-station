@@ -130,7 +130,7 @@ function buildDhlShipmentPayload(order, options = {}) {
       parties,
       pieces: [
         {
-		  id: '1'
+		  id: '1',
           packageType: 'PC',
           numberOfPieces: 1,
           weight: totalWeightKg,
