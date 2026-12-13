@@ -91,7 +91,7 @@ export default function App() {
   const [editingPinId, setEditingPinId] = useState(null);
   const [editingPin, setEditingPin] = useState('');
   const [confirmation, setConfirmation] = useState(null);
-  const busyRef = useRef(false), fetchingRef = useRef(false), refreshPendingRef = useRef(false), menuRef = useRef(null), pinRef = useRef(null);
+  const busyRef = useRef(false), fetchingRef = useRef(false), refreshPendingRef = useRef(false), orderGenerationRef = useRef(0), menuRef = useRef(null), pinRef = useRef(null);
   const notice = useCallback((message, type = 'success') => setToast({ message, type, id: Date.now() }), []);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(null), 3500); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { const close = e => { if (!menuRef.current?.contains(e.target)) setPackerMenu(false); }; document.addEventListener('mousedown', close); return () => document.removeEventListener('mousedown', close); }, []);
@@ -102,10 +102,15 @@ export default function App() {
   const refreshOrders = useCallback(async () => {
     if (fetchingRef.current || busyRef.current) { refreshPendingRef.current = true; return; }
     fetchingRef.current = true;
+ const requestGeneration = orderGenerationRef.current;
     try {
       const docs = await api('/api/orders');
-      if (busyRef.current) refreshPendingRef.current = true;
-      else { setOrders(Array.isArray(docs) ? docs.map(normalize) : []); setSyncError(''); setLastSync(new Date()); }
+      if (busyRef.current || requestGeneration !== orderGenerationRef.current) {
+   refreshPendingRef.current = true;
+ } else {
+   setOrders(Array.isArray(docs) ? docs.map(normalize) : []);
+   setSyncError(''); setLastSync(new Date());
+ }
     } catch (e) { setSyncError(e.message); }
     finally {
       fetchingRef.current = false; setLoading(false);
@@ -173,7 +178,8 @@ export default function App() {
   const mutate = async (order, action, changes = {}) => {
     if (busyRef.current) return null;
     if (!session || !selected) { notice('Välj och verifiera aktiv packare först.', 'error'); return null; }
-    busyRef.current = true; setBusy(true);
+    orderGenerationRef.current += 1;
+ busyRef.current = true; setBusy(true);
     try {
       const saved = normalize(await api('/api/orders', { method: 'POST', headers: { 'x-packer-session': session }, body: JSON.stringify({ id: order.id, _etag: order._etag, action, ...changes }) }));
       setOrders(prev => prev.some(o => o.id === saved.id) ? prev.map(o => o.id === saved.id ? saved : o) : saved.status === 'packing' ? [...prev, saved] : prev);
