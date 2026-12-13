@@ -122,48 +122,49 @@ function buildDhlShipmentPayload(order, options = {}) {
     });
   }
 
-  return {
-    id: '',
-    productCode,
-    shippingDate: new Date().toISOString().slice(0, 10),
-    totalNumberOfPieces: 1,
-    totalWeight: totalWeightKg,
-    payerCode: {
-      code: '1',
-      location: '',
-    },
-    parties,
-    pieces: [
-      {
-        id: [''],
-        packageType: 'PK',
-        numberOfPieces: 1,
-        weight: totalWeightKg,
-        length: 30,
-        width: 20,
-        height: 15,
+return {
+    shipment: {
+      id: '',
+      productCode,
+      shippingDate: new Date().toISOString().slice(0, 10),
+      totalNumberOfPieces: 1,
+      totalWeight: totalWeightKg,
+      payerCode: {
+        code: '1',
+        location: '',
       },
-    ],
-    options: {
-      label: true,
-      shipmentList: false,
-      shipmentListType: 'Consignee',
-      waybill: false,
-      guarantee: false,
-      returnLabel: false,
-      licensePlateBarCode: 'GS1',
-      pageOptions: {
-        pageType: 'Label',
-        outputType: 'PDF',
-        marginLeft: 0,
-        marginTop: 0,
-        padding: 0,
-        paddingTop: 0,
+      parties,
+      pieces: [
+        {
+          id: [''],
+          packageType: 'PK',
+          numberOfPieces: 1,
+          weight: totalWeightKg,
+          length: 30,
+          width: 20,
+          height: 15,
+        },
+      ],
+      options: {
+        label: true,
+        shipmentList: false,
+        shipmentListType: 'Consignee',
+        waybill: false,
+        guarantee: false,
+        returnLabel: false,
+        licensePlateBarCode: 'GS1',
+        pageOptions: {
+          pageType: 'Label',
+          outputType: 'PDF',
+          marginLeft: 0,
+          marginTop: 0,
+          padding: 0,
+          paddingTop: 0,
+        },
+        qrCode: false,
       },
-      qrCode: false,
     },
-  };
-}
+};
 
 function extractBase64Pdf(node) {
   const directMatch =
