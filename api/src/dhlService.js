@@ -11,7 +11,7 @@
 const isSandbox = process.env.DHL_ENV === 'sandbox';
 
 const CONFIG = {
-  wcBaseUrl: (process.env.WC_BASE_URL || 'https://www.eldsbergachark.se').replace(/\/$/, ''),
+  wcBaseUrl: (process.env.WC_STORE_URL || 'https://www.eldsbergachark.se').replace(/\/$/, ''),
   wcConsumerKey: process.env.WC_CONSUMER_KEY || '',
   wcConsumerSecret: process.env.WC_CONSUMER_SECRET || '',
   dhlBaseUrl: isSandbox
@@ -130,6 +130,7 @@ function buildDhlShipmentPayload(order, options = {}) {
       parties,
       pieces: [
         {
+		  id: '1'
           packageType: 'PC',
           numberOfPieces: 1,
           weight: totalWeightKg,
