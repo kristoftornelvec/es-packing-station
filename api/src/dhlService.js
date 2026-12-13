@@ -136,24 +136,24 @@ function buildDhlShipmentPayload(order, options = {}) {
           height: 15,
         },
       ],
-      options: {
-        label: true,
-        shipmentList: false,
-        shipmentListType: 'Consignee',
-        waybill: false,
-        guarantee: false,
-        returnLabel: false,
-        licensePlateBarCode: 'GS1',
-        pageOptions: {
-          pageType: 'Label',
-          outputType: 'PDF',
-          marginLeft: 0,
-          marginTop: 0,
-          padding: 0,
-          paddingTop: 0,
-        },
-        qrCode: false,
+    },
+    options: {
+      label: true,
+      shipmentList: false,
+      shipmentListType: 'Consignee',
+      waybill: false,
+      guarantee: false,
+      returnLabel: false,
+      licensePlateBarCode: 'GS1',
+      pageOptions: {
+        pageType: 'Label',
+        outputType: 'PDF',
+        marginLeft: 0,
+        marginTop: 0,
+        padding: 0,
+        paddingTop: 0,
       },
+      qrCode: false,
     },
   };
 }
@@ -433,3 +433,4 @@ module.exports = {
   syncOrderToWooCommerce,
   processCompletedOrder,
 };
+
