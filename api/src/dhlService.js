@@ -1,5 +1,5 @@
 /**
- * Orders.js (CommonJS)
+ * dhlService.js (CommonJS)
  *
  * 1. Builds a DHL Freight Sweden shipment payload from a Cosmos/WooCommerce order.
  * 2. Calls DHL Print API (`POST /print/printdocuments`) to book shipping & generate the PDF label.
@@ -11,7 +11,7 @@
 const isSandbox = process.env.DHL_ENV === 'sandbox';
 
 const CONFIG = {
-  wcBaseUrl: (process.env.WC_STORE_URL || 'https://www.eldsbergachark.se').replace(/\/$/, ''),
+  wcBaseUrl: (process.env.WC_STORE_URL || process.env.WC_BASE_URL || 'https://www.eldsbergachark.se').replace(/\/$/, ''),
   wcConsumerKey: process.env.WC_CONSUMER_KEY || '',
   wcConsumerSecret: process.env.WC_CONSUMER_SECRET || '',
   dhlBaseUrl: isSandbox
@@ -46,15 +46,6 @@ function assertConfig({ requireWooCommerce = false } = {}) {
   if (requireWooCommerce && (!CONFIG.wcConsumerKey || !CONFIG.wcConsumerSecret)) {
     throw new Error('Missing WC_CONSUMER_KEY or WC_CONSUMER_SECRET environment variables.');
   }
-}
-
-function splitStreetAndNumber(addressLine) {
-  const clean = String(addressLine || '').trim();
-  const match = clean.match(/^(.*?)\s+(\d+\s*[a-zA-Z0-9\-\/]*)$/);
-  if (match) {
-    return { street: match[1].trim(), streetNumber: match[2].trim() };
-  }
-  return { street: clean || 'Okänd gata', streetNumber: '1' };
 }
 
 function calculateTotalWeightKg(items = []) {
@@ -122,7 +113,7 @@ function buildDhlShipmentPayload(order, options = {}) {
     });
   }
 
-return {
+  return {
     shipment: {
       id: '',
       productCode,
@@ -164,7 +155,8 @@ return {
         qrCode: false,
       },
     },
-};
+  };
+}
 
 function extractBase64Pdf(node) {
   const directMatch =
@@ -282,176 +274,4 @@ async function syncOrderToWooCommerce(wcOrderId, trackingNumber, { markCompleted
   }
 
   const response = await fetch(endpoint, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Basic ${basicAuthToken}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(CONFIG.timeoutMs),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(
-      `WooCommerce sync failed for order #${wcOrderId} (HTTP ${response.status}): ${errorBody}`
-    );
-  }
-
-  return response.json();
-}
-
-/**
- * Full completion pipeline for an order:
- *   Step 1: Calling DHL -> Waiting on response -> Shipping booked
- *   Step 2: Sync to WooCommerce -> Updating -> WooCommerce synced
- *
- * Accepts an optional `onProgress(patch)` callback so your API handler can persist live
- * step updates (`api_process`, `api_log`) to Cosmos DB while the pipeline runs.
- */
-async function processCompletedOrder(order, { dhlOptions = {}, markCompleted = true, onProgress } = {}) {
-  const wcOrderId = String(order.order_id ?? order.id);
-  const now = () => new Date().toISOString();
-
-  const state = {
-    api_process: {
-      step: 1,
-      dhl: { status: 'calling', message: '1. Calling DHL — Waiting on response...', updated_at: now() },
-      woocommerce: { status: 'pending', message: '2. Sync to WooCommerce — Waiting...', updated_at: now() },
-    },
-    api_log: [
-      { ts: now(), step: 1, stage: 'Calling DHL', state: 'running', text: '1. Calling DHL → Waiting on response...' },
-    ],
-  };
-
-  const emit = async (patch = {}) => {
-    if (typeof onProgress === 'function') {
-      await onProgress({
-        ...patch,
-        api_process: JSON.parse(JSON.stringify(state.api_process)),
-        api_log: [...state.api_log],
-      });
-    }
-  };
-
-  await emit();
-
-  // --- STEP 1: DHL ---
-  let dhlResult;
-  try {
-    dhlResult = await createDhlShipmentAndLabel(order, dhlOptions);
-    state.api_process.dhl = {
-      status: 'booked',
-      message: `1. Calling DHL — Shipping booked (${dhlResult.trackingNumber})`,
-      tracking_number: dhlResult.trackingNumber,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 1,
-      stage: 'Calling DHL',
-      state: 'done',
-      text: `1. Calling DHL → Shipping booked (${dhlResult.trackingNumber})`,
-    });
-  } catch (err) {
-    state.api_process.dhl = {
-      status: 'failed',
-      message: `1. Calling DHL — Failed: ${err.message}`,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 1,
-      stage: 'Calling DHL',
-      state: 'error',
-      text: `1. Calling DHL → Failed: ${err.message}`,
-    });
-    await emit({
-      wc_sync_status: 'failed',
-      wc_sync_error: err.message,
-    });
-    throw err;
-  }
-
-  // --- STEP 2: WOOCOMMERCE ---
-  state.api_process.step = 2;
-  state.api_process.woocommerce = {
-    status: 'updating',
-    message: '2. Sync to WooCommerce — Updating...',
-    updated_at: now(),
-  };
-  state.api_log.push({
-    ts: now(),
-    step: 2,
-    stage: 'Sync to WooCommerce',
-    state: 'running',
-    text: '2. Sync to WooCommerce → Updating...',
-  });
-
-  await emit({
-    tracking_number: dhlResult.trackingNumber,
-    label_base64: dhlResult.base64Pdf,
-    wc_sync_status: 'processing',
-  });
-
-  try {
-    await syncOrderToWooCommerce(wcOrderId, dhlResult.trackingNumber, { markCompleted });
-    state.api_process.woocommerce = {
-      status: 'synced',
-      message: '2. Sync to WooCommerce — WooCommerce synced',
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 2,
-      stage: 'Sync to WooCommerce',
-      state: 'done',
-      text: '2. Sync to WooCommerce → WooCommerce synced',
-    });
-
-    await emit({
-      tracking_number: dhlResult.trackingNumber,
-      label_base64: dhlResult.base64Pdf,
-      wc_sync_status: 'succeeded',
-      wc_sync_error: null,
-    });
-  } catch (err) {
-    state.api_process.woocommerce = {
-      status: 'failed',
-      message: `2. Sync to WooCommerce — Failed: ${err.message}`,
-      updated_at: now(),
-    };
-    state.api_log.push({
-      ts: now(),
-      step: 2,
-      stage: 'Sync to WooCommerce',
-      state: 'error',
-      text: `2. Sync to WooCommerce → Failed: ${err.message}`,
-    });
-
-    await emit({
-      tracking_number: dhlResult.trackingNumber,
-      label_base64: dhlResult.base64Pdf,
-      wc_sync_status: 'failed',
-      wc_sync_error: err.message,
-    });
-    throw err;
-  }
-
-  return {
-    wcOrderId,
-    trackingNumber: dhlResult.trackingNumber,
-    base64Pdf: dhlResult.base64Pdf,
-    pdfBuffer: dhlResult.pdfBuffer,
-    api_process: state.api_process,
-    api_log: state.api_log,
-  };
-}
-
-module.exports = {
-  buildDhlShipmentPayload,
-  createDhlShipmentAndLabel,
-  syncOrderToWooCommerce,
-  processCompletedOrder,
-};
+    method
