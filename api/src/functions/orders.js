@@ -2,10 +2,13 @@
 const { app } = require('@azure/functions');
 const { CosmosClient } = require('@azure/cosmos');
 const crypto = require('node:crypto');
+const { processCompletedOrder } = require('../dhlService');
+
 let cosmos;
 const container = () => (cosmos ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING)).database('packing_db').container('orders');
 const reply = (status, jsonBody) => ({ status, jsonBody });
 const now = () => new Date().toISOString();
+
 // Stockholm midnight expressed in UTC (handles DST using Intl rather than assuming a fixed offset).
 function stockholmDayStartUtc() {
   const d = new Date();
@@ -65,6 +68,7 @@ function importDoc(raw) {
   const text = key => String(raw[key] || '').slice(0, 500);
   return { id, order_id: raw.order_id ?? id, order_number: text('order_number') || id, order_created_utc: raw.order_created_utc && !Number.isNaN(Date.parse(raw.order_created_utc)) ? raw.order_created_utc : now(), recipient_name: text('recipient_name'), shipping_address_1: text('shipping_address_1'), shipping_postcode: text('shipping_postcode'), shipping_city: text('shipping_city'), shipping_country: text('shipping_country') || 'SE', recipient_phone: text('recipient_phone'), customer_note: text('customer_note'), status: 'to_pack', assigned_to: null, assigned_to_id: null, items, wc_sync_status: 'not_started' };
 }
+
 // Main queue: only orders completed since today's Stockholm midnight; older completed orders are in Admin Historik.
 app.http('getOrders', { methods: ['GET'], authLevel: 'anonymous', route: 'orders', handler: async (req, ctx) => {
   const a = auth(req); if (a.error) return a.error;
@@ -74,6 +78,7 @@ app.http('getOrders', { methods: ['GET'], authLevel: 'anonymous', route: 'orders
     return reply(200, resources.map(normalizeLines));
   } catch (e) { return failure(ctx, e, 'getOrders'); }
 }});
+
 // History is admin-only, paged using a continuation token to avoid unbounded fetchAll and huge RU costs.
 app.http('getOrderHistory', { methods: ['GET'], authLevel: 'anonymous', route: 'orders/history', handler: async (req, ctx) => {
   const a = auth(req, true); if (a.error) return a.error;
@@ -86,6 +91,7 @@ app.http('getOrderHistory', { methods: ['GET'], authLevel: 'anonymous', route: '
     return reply(200, { orders: (page.resources || []).map(normalizeLines), continuation: page.continuationToken || null });
   } catch (e) { return failure(ctx, e, 'getOrderHistory'); }
 }});
+
 app.http('importOrders', { methods: ['POST'], authLevel: 'anonymous', route: 'orders/import', handler: async (req, ctx) => {
   const a = auth(req, true); if (a.error) return a.error;
   try {
@@ -95,6 +101,7 @@ app.http('importOrders', { methods: ['POST'], authLevel: 'anonymous', route: 'or
     return reply(200, result);
   } catch (e) { return failure(ctx, e, 'importOrders'); }
 }});
+
 app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'orders', handler: async (req, ctx) => {
   const a = auth(req); if (a.error) return a.error;
   try {
@@ -158,20 +165,45 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
           if (next.items.some(it => !it.picked)) return reply(400, { error: 'UNPICKED_ITEMS' });
           next.status = 'done'; next.completed_by = p.name; next.completed_at_utc = now();
           next.total_weighed_kg = Math.round(next.items.reduce((sum, it) => sum + (it.actual_weight_kg || 0), 0) * 1000) / 1000 || null;
-          next.wc_sync_status = 'pending'; next.wc_sync_error = null;
+          next.wc_sync_status = 'processing'; next.wc_sync_started_at_utc = now(); next.wc_sync_error = null;
         }
       }
     }
     next.updated_at_utc = now();
     const { resource } = await container().item(id, id).replace(next, { accessCondition: { type: 'IfMatch', condition: stored._etag } });
+
+    // Run Step 1 (DHL booking + PDF label) -> Step 2 (WooCommerce sync) immediately on 'complete'
+    if (action === 'complete') {
+      let currentDoc = resource;
+      try {
+        await processCompletedOrder(currentDoc, {
+          dhlOptions: {
+            productCode: currentDoc.dhl_product_code || '102',
+            totalWeightKg: currentDoc.total_weighed_kg || undefined,
+          },
+          markCompleted: String(process.env.WC_DRY_RUN ?? 'true').toLowerCase() === 'false',
+          onProgress: async (patch) => {
+            currentDoc = { ...currentDoc, ...patch, updated_at_utc: now() };
+            const replaced = await container().item(id, id).replace(currentDoc);
+            currentDoc = replaced.resource;
+          },
+        });
+      } catch (err) {
+        ctx.error(`DHL/WooCommerce pipeline failed for order #${id}:`, err);
+      }
+      return reply(200, normalizeLines(currentDoc));
+    }
+
     return reply(200, normalizeLines(resource));
   } catch (e) { if (e.message === 'INVALID_SPLIT_PARENT') return reply(400, { error: e.message }); return failure(ctx, e, 'saveOrder'); }
 }});
+
 app.http('getPackers', { methods: ['GET'], authLevel: 'anonymous', route: 'packers', handler: async (req, ctx) => {
   const a = auth(req); if (a.error) return a.error;
   try { const config = await roster(); return reply(200, { packers: (config.packers || []).map(safe), _etag: config._etag }); }
   catch (e) { return failure(ctx, e, 'getPackers'); }
 }});
+
 app.http('savePackers', { methods: ['POST'], authLevel: 'anonymous', route: 'packers', handler: async (req, ctx) => {
   const a = auth(req, true); if (a.error) return a.error;
   try {
@@ -193,6 +225,7 @@ app.http('savePackers', { methods: ['POST'], authLevel: 'anonymous', route: 'pac
     return reply(200, { packers: resource.packers.map(safe), _etag: resource._etag });
   } catch (e) { return failure(ctx, e, 'savePackers'); }
 }});
+
 // Best effort local rate limiter. Use a shared limiter or gateway for multi-instance production deployments.
 const attempts = new Map();
 app.http('selectPacker', { methods: ['POST'], authLevel: 'anonymous', route: 'packers/select', handler: async (req, ctx) => {
@@ -211,12 +244,14 @@ app.http('selectPacker', { methods: ['POST'], authLevel: 'anonymous', route: 'pa
     return reply(200, { packer: safe(p), session: token({ userId: a.user.userId, packerId, exp: Date.now() + 12 * 3600000 }) });
   } catch (e) { return failure(ctx, e, 'selectPacker'); }
 }});
+
 // Validate stored session against the actual roster and Entra identity on every app startup.
 app.http('getPackerSession', { methods: ['GET'], authLevel: 'anonymous', route: 'packers/session', handler: async (req, ctx) => {
   const a = auth(req); if (a.error) return a.error;
   try { const p = await packerSession(req, a.user); if (!p) return reply(403, { error: 'PACKER_SESSION_REQUIRED' }); return reply(200, { packer: safe(p) }); }
   catch (e) { return failure(ctx, e, 'getPackerSession'); }
 }});
+
 function labelMetadata(meta, existing) {
   const rows = Array.isArray(meta) ? meta : [];
   const find = names => rows.find(m => names.includes(String(m.key).toLowerCase()) && typeof m.value === 'string')?.value;
@@ -230,7 +265,7 @@ async function wcRequest(url, method, authorization, body) {
   return res.json();
 }
 async function syncWoo(order) {
-  const store = (process.env.WC_STORE_URL || '').replace(/\/+$/, '');
+  const store = (process.env.WC_STORE_URL || process.env.WC_BASE_URL || '').replace(/\/+$/, '');
   const ck = process.env.WC_CONSUMER_KEY, cs = process.env.WC_CONSUMER_SECRET;
   if (!store.startsWith('https://') || !ck || !cs) throw Error('WooCommerce HTTPS URL or credentials missing');
   const url = `${store}/wp-json/wc/v3/orders/${encodeURIComponent(order.order_id || order.id)}`;
@@ -242,6 +277,7 @@ async function syncWoo(order) {
     wc = await wcRequest(url, 'PUT', authorization, { status: 'completed', shipping, meta_data: [
       ...(order.total_weighed_kg ? [{ key: '_parcel_weight_kg', value: String(order.total_weighed_kg) }] : []),
       ...(order.completed_by ? [{ key: '_packed_by', value: String(order.completed_by) }] : []),
+      ...(order.tracking_number ? [{ key: 'tracking_number', value: String(order.tracking_number) }] : []),
     ] });
   }
   return { wc_sync_status: 'succeeded', wc_dry_run: false, wc_synced_at_utc: now(), wc_sync_error: null, ...labelMetadata(wc.meta_data, order) };
