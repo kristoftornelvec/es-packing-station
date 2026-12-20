@@ -72,7 +72,7 @@ function buildDhlShipmentPayload(order, options = {}) {
 
   const defaultProductCode = isDomestic
     ? (servicePointId ? '103' : '118')
-    : '109';
+    : (process.env.DHL_EU_PRODUCT_CODE || '109');
 
   const productCode = String(options.productCode || order.dhl_product_code || defaultProductCode);
   const totalWeightKg = options.totalWeightKg ?? calculateTotalWeightKg(order.items);
