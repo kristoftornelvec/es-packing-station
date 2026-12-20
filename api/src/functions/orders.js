@@ -224,9 +224,10 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
       try {
         await processCompletedOrder(currentDoc, {
           dhlOptions: {
-            productCode: currentDoc.dhl_product_code || '102',
+            ...(currentDoc.dhl_product_code ? { productCode: currentDoc.dhl_product_code } : {}),
             totalWeightKg: currentDoc.total_weighed_kg || undefined,
           },
+
           markCompleted: String(process.env.WC_DRY_RUN ?? 'true').toLowerCase() === 'false',
           onProgress: async (patch) => {
             currentDoc = { ...currentDoc, ...patch, updated_at_utc: now() };
