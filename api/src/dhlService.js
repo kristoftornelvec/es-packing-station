@@ -286,8 +286,14 @@ async function syncOrderToWooCommerce(wcOrderId, trackingNumber, { markCompleted
 
   if (!response.ok) {
     const errorBody = await response.text();
+    const sentProduct = requestBody?.shipment?.productCode || 'unknown';
+    const sentCountry =
+      requestBody?.shipment?.parties?.find((p) => p.type === 'Consignee')?.address?.countryCode ||
+      'unknown';
+
     throw new Error(
-      `WooCommerce sync failed for order #${wcOrderId} (HTTP ${response.status}): ${errorBody}`
+      `DHL Print API HTTP error for order #${order.order_number || order.id} ` +
+        `(productCode=${sentProduct}, country=${sentCountry}, HTTP ${response.status}): ${errorBody}`
     );
   }
 
