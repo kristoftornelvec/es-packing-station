@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Package, ClipboardList, CheckCircle2, ArrowLeft, ArrowRight, User, Search, Upload, AlertCircle, Clock, MapPin, Phone, Check, Play, RotateCcw, Sparkles, X, Layers, ShieldCheck, ChevronDown, Lock, Unlock, Plus, Trash2, Settings, KeyRound, Scale, Split, Printer, History, RefreshCw } from 'lucide-react';
+import { Package, ClipboardList, CheckCircle2, ArrowLeft, ArrowRight, User, Search, Upload, AlertCircle, Clock, MapPin, Phone, Check, Play, RotateCcw, Sparkles, X, Layers, ShieldCheck, ChevronDown, Lock, Unlock, Plus, Trash2, Settings, KeyRound, Scale, Split, Printer, History, RefreshCw, Loader2, Terminal } from 'lucide-react';
 
 const PACKER_KEY = 'es_packing_selected_packer_id';
 const SESSION_KEY = 'es_packing_session';
 const formatTime = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('sv-SE', { timeZone: 'Europe/Stockholm', hour: '2-digit', minute: '2-digit' }) : '—'; };
+const formatLogTime = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('sv-SE', { timeZone: 'Europe/Stockholm', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : ''; };
 const formatDate = value => { const d = new Date(value); return value && !Number.isNaN(d.getTime()) ? d.toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm', month: 'short', day: 'numeric' }) : '—'; };
 const normalize = doc => ({ ...doc, id: String(doc.id ?? doc.order_id), items: (doc.items || []).filter(Boolean).map((it, i) => ({ ...it, line_uid: it.line_uid || it.id || `${doc.id ?? doc.order_id}_${i}`, picked: !!(it.picked ?? it.done) })) });
 const weightValue = value => { const text = String(value).trim().replace(',', '.'); if (!/^\d+(\.\d{1,3})?$/.test(text)) return null; const n = Number(text); return Number.isFinite(n) && n > 0 && n <= 10000 ? n : null; };
@@ -46,10 +47,116 @@ function syncBadge(order) {
   const label = !!(order.label_url || order.label_base64), status = order.wc_sync_status;
   if (status === 'failed') return { text: 'Synkfel: WooCommerce', color: 'bg-red-100 text-red-800 border-red-200', detail: order.wc_sync_error };
   if (status === 'dry_run') return { text: 'WooCommerce: testläge', color: 'bg-amber-100 text-amber-800 border-amber-200' };
-  if (status === 'pending' || status === 'processing') return { text: 'WooCommerce synkas...', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
+  if (status === 'pending' || status === 'processing') return { text: 'API-process pågår...', color: 'bg-indigo-100 text-indigo-800 border-indigo-200' };
+  if (label && status === 'succeeded') return { text: 'DHL bokad • WooCommerce synkad', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
   if (label) return { text: 'Fraktsedel klar', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
   if (status === 'succeeded') return { text: 'WooCommerce klart • Fraktsedel väntar', color: 'bg-amber-100 text-amber-800 border-amber-200' };
   return { text: 'Fraktsedel saknas / status okänd', color: 'bg-slate-100 text-slate-600 border-slate-200' };
+}
+
+function getApiSteps(order) {
+  const proc = order.api_process || {};
+  const hasLabel = !!(order.label_url || order.label_base64 || order.tracking_number);
+
+  const dhlState = proc.dhl?.status
+    || (hasLabel ? 'booked' : (order.wc_sync_status === 'processing' || order.wc_sync_status === 'pending') ? 'calling' : order.wc_sync_status === 'failed' ? 'failed' : 'pending');
+
+  const dhlLabel = proc.dhl?.message
+    || (dhlState === 'booked'
+      ? `1. Calling DHL — Shipping booked${order.tracking_number ? ` (${order.tracking_number})` : ''}`
+      : dhlState === 'calling'
+        ? '1. Calling DHL — Waiting on response...'
+        : dhlState === 'failed'
+          ? `1. Calling DHL — Failed${order.wc_sync_error ? `: ${order.wc_sync_error}` : ''}`
+          : '1. Calling DHL — Queued');
+
+  const wcState = proc.woocommerce?.status
+    || (order.wc_sync_status === 'succeeded'
+      ? 'synced'
+      : (order.wc_sync_status === 'processing' || (hasLabel && order.wc_sync_status === 'pending'))
+        ? 'updating'
+        : order.wc_sync_status === 'failed'
+          ? 'failed'
+          : 'pending');
+
+  const wcLabel = proc.woocommerce?.message
+    || (wcState === 'synced'
+      ? '2. Sync to WooCommerce — WooCommerce synced'
+      : wcState === 'updating'
+        ? '2. Sync to WooCommerce — Updating...'
+        : wcState === 'failed'
+          ? `2. Sync to WooCommerce — Failed${order.wc_sync_error ? `: ${order.wc_sync_error}` : ''}`
+          : '2. Sync to WooCommerce — Waiting');
+
+  const logs = Array.isArray(order.api_log) && order.api_log.length
+    ? order.api_log
+    : [
+        { step: 1, state: dhlState === 'booked' ? 'done' : dhlState === 'calling' ? 'running' : dhlState === 'failed' ? 'error' : 'pending', text: dhlLabel },
+        { step: 2, state: wcState === 'synced' ? 'done' : wcState === 'updating' ? 'running' : wcState === 'failed' ? 'error' : 'pending', text: wcLabel },
+      ];
+
+  return { dhlState, dhlLabel, wcState, wcLabel, logs };
+}
+
+function ApiProcessTracker({ order }) {
+  const [logOpen, setLogOpen] = useState(false);
+  if (order.status !== 'done') return null;
+
+  const { dhlState, dhlLabel, wcState, wcLabel, logs } = getApiSteps(order);
+
+  const renderStepIcon = (st) => {
+    if (st === 'booked' || st === 'synced' || st === 'done') return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />;
+    if (st === 'calling' || st === 'updating' || st === 'running') return <Loader2 className="w-3.5 h-3.5 text-indigo-600 animate-spin shrink-0" />;
+    if (st === 'failed' || st === 'error') return <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />;
+    return <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
+  };
+
+  const stepTextClass = (st) => {
+    if (st === 'booked' || st === 'synced') return 'text-emerald-900 font-bold';
+    if (st === 'calling' || st === 'updating') return 'text-indigo-900 font-bold';
+    if (st === 'failed') return 'text-red-800 font-bold';
+    return 'text-slate-500 font-medium';
+  };
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white/90 p-2.5 space-y-1.5 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-extrabold uppercase tracking-wider text-slate-500 text-[10px]">API-process</span>
+        <button
+          type="button"
+          onClick={() => setLogOpen(v => !v)}
+          className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+        >
+          <Terminal className="w-3 h-3" />
+          {logOpen ? 'Dölj logg' : `Visa logg (${logs.length})`}
+        </button>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-start gap-1.5">
+          {renderStepIcon(dhlState)}
+          <span className={`leading-tight ${stepTextClass(dhlState)}`}>{dhlLabel}</span>
+        </div>
+        <div className="flex items-start gap-1.5">
+          {renderStepIcon(wcState)}
+          <span className={`leading-tight ${stepTextClass(wcState)}`}>{wcLabel}</span>
+        </div>
+      </div>
+
+      {logOpen && (
+        <div className="mt-2 pt-2 border-t border-slate-100 bg-slate-900 text-slate-100 rounded-md p-2 font-mono text-[10px] space-y-1 max-h-36 overflow-y-auto">
+          {logs.map((entry, idx) => (
+            <div key={idx} className="flex items-start gap-1.5 leading-snug">
+              <span className="text-slate-400 shrink-0">{entry.ts ? `[${formatLogTime(entry.ts)}]` : '•'}</span>
+              <span className={entry.state === 'error' ? 'text-red-400' : entry.state === 'done' ? 'text-emerald-400' : entry.state === 'running' ? 'text-amber-300' : 'text-slate-300'}>
+                {entry.text}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function App() {
@@ -91,21 +198,28 @@ export default function App() {
   const [editingPinId, setEditingPinId] = useState(null);
   const [editingPin, setEditingPin] = useState('');
   const [confirmation, setConfirmation] = useState(null);
-  const busyRef = useRef(false), fetchingRef = useRef(false), refreshPendingRef = useRef(false), menuRef = useRef(null), pinRef = useRef(null);
+  const [editingOrderId, setEditingOrderId] = useState(null);
+  const [editFields, setEditFields] = useState({});
+  const [editItems, setEditItems] = useState([]);
+  const busyRef = useRef(false), fetchingRef = useRef(false), refreshPendingRef = useRef(false), orderGenerationRef = useRef(0), menuRef = useRef(null), pinRef = useRef(null);
   const notice = useCallback((message, type = 'success') => setToast({ message, type, id: Date.now() }), []);
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(null), 3500); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { const close = e => { if (!menuRef.current?.contains(e.target)) setPackerMenu(false); }; document.addEventListener('mousedown', close); return () => document.removeEventListener('mousedown', close); }, []);
   useEffect(() => { if (challenge) pinRef.current?.focus(); }, [challenge]);
   useEffect(() => { setWeightKey(null); setEditingAddress(false); setEarlyComplete(false); }, [orderId]);
 
-  // Refresh coordination: overlapping requests queue exactly one follow-up; no stale response overwrites a write.
   const refreshOrders = useCallback(async () => {
     if (fetchingRef.current || busyRef.current) { refreshPendingRef.current = true; return; }
     fetchingRef.current = true;
+    const requestGeneration = orderGenerationRef.current;
     try {
       const docs = await api('/api/orders');
-      if (busyRef.current) refreshPendingRef.current = true;
-      else { setOrders(Array.isArray(docs) ? docs.map(normalize) : []); setSyncError(''); setLastSync(new Date()); }
+      if (busyRef.current || requestGeneration !== orderGenerationRef.current) {
+        refreshPendingRef.current = true;
+      } else {
+        setOrders(Array.isArray(docs) ? docs.map(normalize) : []);
+        setSyncError(''); setLastSync(new Date());
+      }
     } catch (e) { setSyncError(e.message); }
     finally {
       fetchingRef.current = false; setLoading(false);
@@ -147,17 +261,55 @@ export default function App() {
       } finally { if (!cancelled) setSessionChecking(false); }
     })();
     refreshOrders(); refreshPackers();
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshOrders(); }, 10000);
+    // Poll faster (3s) while any completed order is still running its DHL/WooCommerce API pipeline
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') refreshOrders(); }, 4000);
     const rosterTimer = setInterval(() => { if (document.visibilityState === 'visible') refreshPackers(); }, 60000);
     const visible = () => { if (document.visibilityState === 'visible') { refreshOrders(); refreshPackers(); } };
     document.addEventListener('visibilitychange', visible);
     return () => { cancelled = true; clearInterval(timer); clearInterval(rosterTimer); document.removeEventListener('visibilitychange', visible); };
   }, [refreshOrders, refreshPackers]);
   useEffect(() => { if (tab === 'history' && admin && !historyLoaded) refreshHistory(); }, [tab, admin, historyLoaded, refreshHistory]);
+  const latestOrdersRef = useRef(orders);
+  latestOrdersRef.current = orders;
+  const isEditLocked = o => !!(o?.edit_lock?.expires_at_utc && Date.parse(o.edit_lock.expires_at_utc) > Date.now());
+  const isMyEdit = o => isEditLocked(o) && o.edit_lock.packer_id === selectedId;
+  const startEdit = async o => {
+    if (editingOrderId) return notice('Avsluta den pågående redigeringen först.', 'error');
+    if (isEditLocked(o) && !isMyEdit(o)) return notice(`Redigeras av ${o.edit_lock.packer_name}`, 'error');
+    const saved = await mutate(o, 'edit_start');
+    if (!saved) return;
+    setEditFields(Object.fromEntries(['recipient_name','recipient_phone','customer_note','shipping_address_1','shipping_postcode','shipping_city','shipping_country'].map(k => [k, saved[k] || (k === 'shipping_country' ? 'SE' : '')])));
+    setEditItems(saved.items.map(it => ({...it})));
+    setEditingOrderId(saved.id); setOrderId(saved.id); setTab('worker');
+  };
+  const saveEdit = async () => {
+    const current = latestOrdersRef.current.find(o => o.id === editingOrderId);
+    if (!current) return;
+    const items = editItems.map(it => ({...it,quantity_to_pack:Number(it.quantity_to_pack),sku:String(it.sku||''),product_name:String(it.product_name||'')}));
+    if (!items.length || items.some(it => !it.product_name.trim() || !Number.isSafeInteger(it.quantity_to_pack) || it.quantity_to_pack < 1)) return notice('Ange minst en artikel med namn och giltigt antal.', 'error');
+    const saved = await mutate(current, 'edit_save', {fields:editFields,items});
+    if (saved) { setEditingOrderId(null);setOrderId(null);setTab('overview');notice('Ändringar sparade.'); }
+  };
+  const cancelEdit = async () => {
+    const current = latestOrdersRef.current.find(o => o.id === editingOrderId);
+    if (!current) return;
+    if (await mutate(current,'edit_cancel')) {setEditingOrderId(null);setOrderId(null);setTab('overview');notice('Redigering avbruten.','info');}
+  };
+  useEffect(() => {
+    if (!editingOrderId) return;
+    const timer=setInterval(() => {
+      if (busyRef.current) return;
+      const current=latestOrdersRef.current.find(o=>o.id===editingOrderId);
+      if (current && isEditLocked(current)) mutate(current,'edit_renew');
+    },120000);
+    const warn=e=>{e.preventDefault();e.returnValue='';};
+    window.addEventListener('beforeunload',warn);
+    return ()=>{clearInterval(timer);window.removeEventListener('beforeunload',warn);};
+  },[editingOrderId]);
   const selected = packers.find(p => p.id === selectedId);
   const active = orders.find(o => o.id === orderId) || historyOrders.find(o => o.id === orderId);
   const counts = useMemo(() => ({ all: orders.length, to_pack: orders.filter(o => o.status === 'to_pack').length, packing: orders.filter(o => o.status === 'packing').length, done: orders.filter(o => o.status === 'done').length }), [orders]);
-  const match = (o, q) => !q || [o.order_number, o.recipient_name, o.shipping_city, o.assigned_to, ...(o.items || []).flatMap(it => [it.sku, it.product_name])].some(v => String(v || '').toLowerCase().includes(q));
+  const match = (o, q) => !q || [o.order_number, o.recipient_name, o.shipping_city, o.assigned_to, o.tracking_number, ...(o.items || []).flatMap(it => [it.sku, it.product_name])].some(v => String(v || '').toLowerCase().includes(q));
   const visible = useMemo(() => orders.filter(o => (filter === 'all' || o.status === filter) && match(o, search.trim().toLowerCase())), [orders, filter, search]);
   const visibleHistory = useMemo(() => historyOrders.filter(o => match(o, historySearch.trim().toLowerCase())), [historyOrders, historySearch]);
   const queue = useMemo(() => orders.filter(o => o.status === 'to_pack').sort((a, b) => (Date.parse(a.order_created_utc) || 0) - (Date.parse(b.order_created_utc) || 0)), [orders]);
@@ -169,11 +321,33 @@ export default function App() {
       setChallenge(null); setPin(''); setPinError(''); setPackerMenu(false); notice(`Aktiv packare: ${result.packer.name}`, 'info');
     } catch (e) { if (p.pinEnabled) setPinError(e.message === 'INVALID_PIN' ? 'Fel PIN-kod.' : e.message); else notice(e.message, 'error'); }
   };
-  const choosePacker = p => { setPackerMenu(false); if (p.pinEnabled) { setChallenge(p); setPin(''); setPinError(''); } else selectPacker(p); };
+  const choosePacker = p => { if (editingOrderId) return notice('Avsluta redigeringen innan du byter packare.', 'error'); setPackerMenu(false); if (p.pinEnabled) { setChallenge(p); setPin(''); setPinError(''); } else selectPacker(p); };
   const mutate = async (order, action, changes = {}) => {
     if (busyRef.current) return null;
     if (!session || !selected) { notice('Välj och verifiera aktiv packare först.', 'error'); return null; }
+    orderGenerationRef.current += 1;
     busyRef.current = true; setBusy(true);
+
+    // Optimistically show initial API pipeline state on the Completed card immediately
+    if (action === 'complete') {
+      const nowIso = new Date().toISOString();
+      const optimisticOrder = normalize({
+        ...order,
+        ...changes,
+        status: 'done',
+        wc_sync_status: 'processing',
+        api_process: {
+          step: 1,
+          dhl: { status: 'calling', message: '1. Calling DHL — Waiting on response...', updated_at: nowIso },
+          woocommerce: { status: 'pending', message: '2. Sync to WooCommerce — Waiting...', updated_at: nowIso },
+        },
+        api_log: [
+          { ts: nowIso, step: 1, stage: 'Calling DHL', state: 'running', text: '1. Calling DHL → Waiting on response...' },
+        ],
+      });
+      setOrders(prev => prev.some(o => o.id === optimisticOrder.id) ? prev.map(o => o.id === optimisticOrder.id ? optimisticOrder : o) : [...prev, optimisticOrder]);
+    }
+
     try {
       const saved = normalize(await api('/api/orders', { method: 'POST', headers: { 'x-packer-session': session }, body: JSON.stringify({ id: order.id, _etag: order._etag, action, ...changes }) }));
       setOrders(prev => prev.some(o => o.id === saved.id) ? prev.map(o => o.id === saved.id ? saved : o) : saved.status === 'packing' ? [...prev, saved] : prev);
@@ -190,6 +364,7 @@ export default function App() {
     }
   };
   const claim = async (o, takeover = false) => {
+    if (isEditLocked(o) || editingOrderId) return notice('Ordern är låst för redigering.', 'error');
     if (o.status === 'done') { setOrderId(o.id); setTab('worker'); return; }
     if (takeover) { setConfirmation({ title: 'Ta över pågående order?', message: `Order #${o.order_number} packas av ${o.assigned_to || 'en annan packare'}. Vill du ta över?`, label: 'Ja, ta över', color: 'indigo', run: async () => { const saved = await mutate(o, 'takeover'); if (saved) { setOrderId(saved.id); setTab('worker'); } } }); return; }
     const saved = await mutate(o, 'claim'); if (saved) { setOrderId(saved.id); setTab('worker'); }
@@ -213,7 +388,12 @@ export default function App() {
     if (o.items.some(it => it.requires_weight && weightValue(it.actual_weight_kg ?? '') === null)) { notice('En eller flera artiklar saknar obligatorisk vikt.', 'error'); return; }
     const items = force ? o.items.map(it => ({ ...it, picked: true })) : o.items;
     if (items.some(it => !it.picked)) { setEarlyComplete(true); return; }
-    if (await mutate(o, 'complete', { items })) { setEarlyComplete(false); setOrderId(null); setTab('overview'); notice(`Order #${o.order_number} klar! WooCommerce-synk köad.`); }
+    setEarlyComplete(false); setOrderId(null); setTab('overview');
+    notice(`Order #${o.order_number} klar! Bokar DHL & synkar WooCommerce...`, 'info');
+    const saved = await mutate(o, 'complete', { items });
+    if (saved) {
+      notice(`Order #${o.order_number}: DHL bokad & WooCommerce synkad!`);
+    }
   };
   const saveAddress = async o => { if (await mutate(o, 'update', { address })) { setEditingAddress(false); notice('Leveransadress uppdaterad'); } };
   const saveRoster = async (list, message) => {
@@ -251,14 +431,15 @@ export default function App() {
     const other = o.status === 'packing' && o.assigned_to_id !== selectedId;
     const badge = syncBadge(o);
     return <article key={o.id} className={`rounded-xl border transition-colors p-4 flex flex-col justify-between gap-3 shadow-xs ${o.status === 'packing' ? 'border-indigo-300 ring-1 ring-indigo-100 bg-white' : o.status === 'done' ? 'border-emerald-200 bg-emerald-50/20' : 'border-slate-200 bg-white hover:border-slate-300'}`}>
-      <div><div className="flex justify-between items-center gap-2 mb-2"><div className="flex items-center gap-2"><strong className="text-lg font-extrabold tracking-tight text-slate-900">#{String(o.order_number || o.id).replace(/^#/, '')}</strong><span className="inline-flex gap-1 items-center text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md"><Clock className="w-3 h-3"/>{formatTime(o.order_created_utc)}</span></div><span className={`shrink-0 text-xs font-bold px-2.5 py-0.5 rounded-full border ${o.status === 'to_pack' ? 'bg-amber-100 text-amber-800 border-amber-200' : o.status === 'packing' ? 'bg-indigo-100 text-indigo-800 border-indigo-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>{o.status === 'to_pack' ? 'Att packa' : o.status === 'packing' ? o.assigned_to || 'Pågår' : '✓ Klar'}</span></div>
+      <div><div className="flex justify-between items-center gap-2 mb-2"><div className="flex items-center gap-2"><strong className="text-lg font-extrabold tracking-tight text-slate-900">#{String(o.order_number || o.id).replace(/^#/, '')}</strong><span className="inline-flex gap-1 items-center text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md"><Clock className="w-3 h-3"/>{formatTime(o.order_created_utc)}</span></div><span className={`shrink-0 text-xs font-bold px-2.5 py-0.5 rounded-full border ${o.status === 'to_pack' ? 'bg-amber-100 text-amber-800 border-amber-200' : o.status === 'packing' ? 'bg-indigo-100 text-indigo-800 border-indigo-200' : 'bg-emerald-100 text-emerald-800 border-emerald-200'}`}>{o.status === 'to_pack' ? 'Att packa' : o.status === 'packing' ? o.assigned_to || 'Pågår' : '✓ Klar'}</span>{o.status === 'to_pack' && <button disabled={busy || (isEditLocked(o) && !isMyEdit(o))} onClick={() => startEdit(o)} className="shrink-0 text-xs font-bold px-2.5 py-0.5 rounded-full border bg-red-100 text-red-800 border-red-200 hover:bg-red-200">Ändra</button>}{isEditLocked(o) && <span className="text-xs font-bold text-red-700">Redigeras</span>}</div>
       <div className="text-sm font-semibold text-slate-800">{o.recipient_name}</div><div className="text-xs text-slate-500 flex items-center gap-1 mt-0.5"><MapPin className="w-3.5 h-3.5"/>{o.shipping_postcode} {o.shipping_city} ({o.shipping_country})</div>
       {o.customer_note && <div className="mt-2.5 p-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 flex gap-1.5"><AlertCircle className="w-4 h-4 text-amber-600 shrink-0"/><strong>{o.customer_note}</strong></div>}
       <div className="mt-3 pt-2.5 border-t border-slate-100 space-y-1">{o.items.slice(0,3).map(it => <div key={it.line_uid} className="flex items-center justify-between gap-2 text-xs"><span className={`truncate ${it.picked ? 'line-through text-slate-400' : 'font-medium text-slate-700'}`}>{it.product_name}{it.actual_weight_kg != null ? ` (${it.actual_weight_kg} kg)` : ''}</span><b className={`px-1.5 py-0.5 rounded ${it.picked ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-800'}`}>{it.quantity_to_pack}x</b></div>)}{o.items.length > 3 && <p className="text-xs text-slate-400">+ {o.items.length - 3} fler orderrader...</p>}</div>
       </div>
       {badge && <div title={badge.detail || ''} className={`self-start text-[11px] font-bold px-2 py-1 rounded-lg border ${badge.color}`}>{badge.text}</div>}
+      <ApiProcessTracker order={o} />
       <div className="flex items-center justify-between gap-2 pt-2"><span className={`text-xs font-semibold ${o.status === 'packing' ? 'text-indigo-700' : 'text-slate-500'}`}>{o.status === 'packing' ? `Plockat: ${done} / ${total} st` : `${o.items.length} rader (${total} st)`}</span><div className="flex gap-1.5">
-        {o.status === 'to_pack' && <button disabled={busy} className={ui.dark} onClick={() => claim(o)}><Play className="w-3.5 h-3.5"/>Plocka order</button>}
+        {o.status === 'to_pack' && <button disabled={busy || isEditLocked(o)} className={ui.dark} onClick={() => claim(o)}><Play className="w-3.5 h-3.5"/>Plocka order</button>}
         {o.status === 'packing' && <button disabled={busy} className={`${ui.dark} ${other ? '!bg-indigo-50 !text-indigo-800 border border-indigo-300 hover:!bg-indigo-100' : '!bg-indigo-600 hover:!bg-indigo-700'}`} onClick={() => claim(o, other)}>{other ? 'Ta över / Öppna' : 'Fortsätt packa'}<ArrowRight className="w-3.5 h-3.5"/></button>}
         {o.status === 'done' && <>{(o.label_url || o.label_base64) && <button className={ui.dark} onClick={() => { if (!printLabel(o)) notice('Kunde inte öppna fraktsedeln.', 'error'); }}><Printer className="w-3.5 h-3.5"/>Fraktsedel</button>}{admin && <button disabled={busy} className={ui.subtle} onClick={() => setConfirmation({ title: 'Öppna klar order igen?', message: `Order #${o.order_number} öppnas för kontroll. WooCommerce påverkas inte automatiskt.`, label: 'Ja, öppna igen', color: 'amber', run: async () => { if (await mutate(o, 'reopen')) { setOrderId(o.id); setTab('worker'); } } })}><RotateCcw className="w-3.5 h-3.5"/>Öppna igen</button>}</>}
       </div></div>
@@ -308,10 +489,15 @@ export default function App() {
     </div>
   )}
 </div><div className="flex justify-center mt-6">{historyLoading ? <span className="text-sm text-slate-500">Laddar historik...</span> : historyNext ? <button className={ui.dark} onClick={() => refreshHistory(historyNext, true)}>Ladda fler historiska ordrar</button> : historyLoaded ? <span className="text-sm font-semibold text-slate-500">Alla historiska ordrar har laddats ({historyOrders.length})</span> : null}</div></main>}
-    {tab === 'worker' && <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">{!active ? <div className="max-w-3xl mx-auto bg-white rounded-2xl border border-slate-200 p-6"><div className="flex justify-between items-center gap-3 mb-4"><div><h2 className="text-lg font-extrabold">Välj nästa order att packa</h2><p className="text-sm text-slate-500">Sorterat med äldsta order först. Packare: <b>{selected?.name || 'Ej vald'}</b></p></div><button className={ui.subtle} onClick={() => setTab('overview')}>Till översikt</button></div><h3 className="text-xs font-extrabold uppercase text-indigo-700 mb-2">Pågående packning</h3><div className="space-y-2 mb-6">{orders.filter(o => o.status === 'packing').map(o => <button key={o.id} disabled={busy} className="w-full p-4 border border-indigo-200 rounded-xl bg-indigo-50/60 text-left hover:bg-indigo-100 flex justify-between" onClick={() => claim(o,o.assigned_to_id !== selectedId)}><span><b>#{o.order_number}</b> • {o.recipient_name} • {o.assigned_to}</span><ArrowRight className="w-4 h-4 text-indigo-700"/></button>)}</div><h3 className="text-xs font-extrabold uppercase text-slate-500 mb-2">Väntar i kö ({counts.to_pack})</h3><div className="space-y-2.5">{queue.map((o,i) => <button key={o.id} disabled={busy} className={`w-full p-4 rounded-xl border flex justify-between items-center gap-3 text-left ${i === 0 ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-white hover:bg-slate-50'}`} onClick={() => claim(o)}><div><b>#{o.order_number}</b>{i === 0 && <span className="bg-amber-500 text-white rounded px-2 py-0.5 ml-2 text-[11px] font-extrabold">NÄSTA I TUR</span>}<p className="text-sm text-slate-600">{o.recipient_name} • {o.shipping_city} • {formatDate(o.order_created_utc)} {formatTime(o.order_created_utc)}</p>{o.customer_note && <p className="text-xs text-amber-800 font-bold">{o.customer_note}</p>}</div><span className="px-4 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-extrabold flex gap-1 items-center"><Play className="w-3.5 h-3.5"/>Starta</span></button>)}</div></div> : <div className="space-y-5"><section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs"><div className="flex flex-col lg:flex-row justify-between gap-4"><div className="space-y-2"><div className="flex flex-wrap items-center gap-2.5"><button className="text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-lg flex gap-1 items-center" onClick={() => setOrderId(null)}><ArrowLeft className="w-3.5 h-3.5"/>Byt order</button><h2 className="text-2xl font-black">Order #{active.order_number}</h2><span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-900"><User className="w-3.5 h-3.5"/>Packas av: {active.assigned_to || 'Okänd'}</span></div><div className="flex flex-wrap gap-3 items-center text-sm"><b>{active.recipient_name}</b><div className="inline-flex flex-wrap gap-2 items-center bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1"><MapPin className="w-4 h-4 text-slate-400"/>{active.shipping_address_1}, {active.shipping_postcode} {active.shipping_city} ({active.shipping_country}){active.status === 'packing' && active.assigned_to_id === selectedId && !editingAddress && <button className="bg-white border rounded text-xs px-2 py-0.5 font-bold hover:bg-amber-50" onClick={() => { setAddress({ shipping_address_1: active.shipping_address_1 || '', shipping_postcode: active.shipping_postcode || '', shipping_city: active.shipping_city || '', shipping_country: active.shipping_country || 'SE' }); setEditingAddress(true); }}><Unlock className="w-3 h-3 inline"/> Lås upp</button>}</div>{active.recipient_phone && <span className="flex gap-1 items-center"><Phone className="w-4 h-4"/>{active.recipient_phone}</span>}</div></div><div className="flex flex-wrap gap-2 items-start">{active.status === 'packing' && active.assigned_to_id === selectedId && <><button disabled={busy} className={ui.subtle} onClick={async () => { if (await mutate(active,'release')) { setOrderId(null); setTab('overview'); notice('Order återförd till kön','info'); } }}>Släpp order (tillbaka till kö)</button><button disabled={busy} className={`${ui.green} px-6 py-3 text-sm`} onClick={() => complete(active)}><CheckCircle2 className="w-5 h-5"/>Order klar</button></>}{active.status === 'done' && (active.label_url || active.label_base64) && <button className={ui.dark} onClick={() => printLabel(active)}><Printer className="w-4 h-4"/>Fraktsedel</button>}</div></div>
+    {tab === 'worker' && <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6">{editingOrderId && active ? <div className="max-w-5xl mx-auto space-y-5">
+<section className="bg-red-50 border-2 border-red-200 rounded-2xl p-5 flex flex-wrap justify-between gap-3"><div><h2 className="text-xl font-black text-red-900">Ändra order #{active.order_number}</h2><p className="text-sm font-bold text-red-700">Ordern är låst för packning tills ändringarna sparas eller avbryts.</p></div><div className="flex gap-2"><button disabled={busy} onClick={cancelEdit} className={ui.subtle}>Avbryt</button><button disabled={busy || !isMyEdit(active)} onClick={saveEdit} className={ui.green}><Check className="w-4 h-4"/>Spara ändringar</button></div></section>
+<section className="bg-white border rounded-2xl p-5"><h3 className="font-extrabold mb-4">Kund och leveransuppgifter</h3><div className="grid grid-cols-1 sm:grid-cols-2 gap-4">{[['recipient_name','Namn'],['recipient_phone','Telefon'],['shipping_address_1','Gatuadress'],['shipping_postcode','Postnummer'],['shipping_city','Ort'],['shipping_country','Land']].map(([key,label])=><label key={key} className="text-sm font-bold">{label}<input className={`${ui.input} block w-full mt-1`} value={editFields[key]||''} onChange={e=>setEditFields(f=>({...f,[key]:e.target.value}))}/></label>)}<label className="sm:col-span-2 text-sm font-bold">Kundnoteringar<textarea rows={4} className={`${ui.input} block w-full mt-1`} value={editFields.customer_note||''} onChange={e=>setEditFields(f=>({...f,customer_note:e.target.value}))}/></label></div></section>
+<section className="bg-white border rounded-2xl p-5"><h3 className="font-extrabold mb-4">Artiklar ({editItems.length})</h3><div className="space-y-3">{editItems.map(it=><div key={it.line_uid} className="p-3 rounded-xl border bg-slate-50 grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_8rem_6rem_auto] gap-3 items-end"><label className="text-xs font-bold">Produktnamn<input className={`${ui.input} block w-full mt-1`} value={it.product_name||''} onChange={e=>setEditItems(a=>a.map(x=>x.line_uid===it.line_uid?{...x,product_name:e.target.value}:x))}/></label><label className="text-xs font-bold">Art.nr<input className={`${ui.input} block w-full mt-1`} value={it.sku||''} onChange={e=>setEditItems(a=>a.map(x=>x.line_uid===it.line_uid?{...x,sku:e.target.value}:x))}/></label><label className="text-xs font-bold">Antal<input type="number" min="1" max="10000" step="1" className={`${ui.input} block w-full mt-1`} value={it.quantity_to_pack} onChange={e=>setEditItems(a=>a.map(x=>x.line_uid===it.line_uid?{...x,quantity_to_pack:e.target.value}:x))}/></label><button disabled={editItems.length===1} className="px-3 py-2 rounded-lg bg-red-100 border border-red-200 text-red-800 text-xs font-bold disabled:opacity-40" onClick={()=>setEditItems(a=>a.filter(x=>x.line_uid!==it.line_uid))}><Trash2 className="w-4 h-4 inline"/> Ta bort</button><label className="sm:col-span-full text-xs font-bold flex items-center gap-2"><input type="checkbox" checked={!!it.requires_weight} onChange={e=>setEditItems(a=>a.map(x=>x.line_uid===it.line_uid?{...x,requires_weight:e.target.checked}:x))}/> Kräver vägning</label></div>)}</div><button className={`${ui.subtle} mt-4 !bg-emerald-50 !text-emerald-800`} onClick={()=>setEditItems(a=>[...a,{line_uid:crypto.randomUUID(),sku:'',product_name:'',quantity_to_pack:1,picked:false,requires_weight:false,actual_weight_kg:null}])}><Plus className="w-4 h-4"/>Lägg till artikel</button></section>
+<div className="flex justify-end gap-2"><button disabled={busy} onClick={cancelEdit} className={ui.subtle}>Avbryt</button><button disabled={busy || !isMyEdit(active)} onClick={saveEdit} className={ui.green}>Spara ändringar</button></div></div> : !active ? <div className="max-w-3xl mx-auto bg-white rounded-2xl border border-slate-200 p-6"><div className="flex justify-between items-center gap-3 mb-4"><div><h2 className="text-lg font-extrabold">Välj nästa order att packa</h2><p className="text-sm text-slate-500">Sorterat med äldsta order först. Packare: <b>{selected?.name || 'Ej vald'}</b></p></div><button className={ui.subtle} onClick={() => setTab('overview')}>Till översikt</button></div><h3 className="text-xs font-extrabold uppercase text-indigo-700 mb-2">Pågående packning</h3><div className="space-y-2 mb-6">{orders.filter(o => o.status === 'packing').map(o => <button key={o.id} disabled={busy} className="w-full p-4 border border-indigo-200 rounded-xl bg-indigo-50/60 text-left hover:bg-indigo-100 flex justify-between" onClick={() => claim(o,o.assigned_to_id !== selectedId)}><span><b>#{o.order_number}</b> • {o.recipient_name} • {o.assigned_to}</span><ArrowRight className="w-4 h-4 text-indigo-700"/></button>)}</div><h3 className="text-xs font-extrabold uppercase text-slate-500 mb-2">Väntar i kö ({counts.to_pack})</h3><div className="space-y-2.5">{queue.map((o,i) => <button key={o.id} disabled={busy || isEditLocked(o)} className={`w-full p-4 rounded-xl border flex justify-between items-center gap-3 text-left ${i === 0 ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-white hover:bg-slate-50'}`} onClick={() => claim(o)}><div><b>#{o.order_number}</b>{i === 0 && <span className="bg-amber-500 text-white rounded px-2 py-0.5 ml-2 text-[11px] font-extrabold">NÄSTA I TUR</span>}<p className="text-sm text-slate-600">{o.recipient_name} • {o.shipping_city} • {formatDate(o.order_created_utc)} {formatTime(o.order_created_utc)}</p>{o.customer_note && <p className="text-xs text-amber-800 font-bold">{o.customer_note}</p>}</div><span className="px-4 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-extrabold flex gap-1 items-center"><Play className="w-3.5 h-3.5"/>Starta</span></button>)}</div></div> : <div className="space-y-5"><section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs"><div className="flex flex-col lg:flex-row justify-between gap-4"><div className="space-y-2"><div className="flex flex-wrap items-center gap-2.5"><button className="text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-lg flex gap-1 items-center" onClick={() => setOrderId(null)}><ArrowLeft className="w-3.5 h-3.5"/>Byt order</button><h2 className="text-2xl font-black">Order #{active.order_number}</h2><span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold bg-indigo-100 text-indigo-900"><User className="w-3.5 h-3.5"/>Packas av: {active.assigned_to || 'Okänd'}</span></div><div className="flex flex-wrap gap-3 items-center text-sm"><b>{active.recipient_name}</b><div className="inline-flex flex-wrap gap-2 items-center bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1"><MapPin className="w-4 h-4 text-slate-400"/>{active.shipping_address_1}, {active.shipping_postcode} {active.shipping_city} ({active.shipping_country}){active.status === 'packing' && active.assigned_to_id === selectedId && !editingAddress && <button className="bg-white border rounded text-xs px-2 py-0.5 font-bold hover:bg-amber-50" onClick={() => startEdit(active)}><Unlock className="w-3 h-3 inline"/> Lås upp</button>}</div>{active.recipient_phone && <span className="flex gap-1 items-center"><Phone className="w-4 h-4"/>{active.recipient_phone}</span>}</div></div><div className="flex flex-wrap gap-2 items-start">{active.status === 'packing' && active.assigned_to_id === selectedId && <><button disabled={busy} className={ui.subtle} onClick={async () => { if (await mutate(active,'release')) { setOrderId(null); setTab('overview'); notice('Order återförd till kön','info'); } }}>Släpp order (tillbaka till kö)</button><button disabled={busy} className={`${ui.green} px-6 py-3 text-sm`} onClick={() => complete(active)}><CheckCircle2 className="w-5 h-5"/>Order klar</button></>}{active.status === 'done' && (active.label_url || active.label_base64) && <button className={ui.dark} onClick={() => printLabel(active)}><Printer className="w-4 h-4"/>Fraktsedel</button>}</div></div>
       {editingAddress && <div className="mt-3 p-3 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap gap-2 items-end">{[['shipping_address_1','Gatuadress'],['shipping_postcode','Postnr'],['shipping_city','Ort'],['shipping_country','Land']].map(([key,label]) => <label key={key} className="text-xs font-bold">{label}<input className={`${ui.input} block w-36`} value={address[key] || ''} onChange={e => setAddress(d => ({ ...d, [key]: e.target.value }))}/></label>)}<button disabled={busy} className={ui.green} onClick={() => saveAddress(active)}>Spara</button><button className={ui.subtle} onClick={() => setEditingAddress(false)}>Avbryt</button></div>}
       {active.customer_note && <div className="mt-4 p-4 rounded-xl bg-amber-100 border-2 border-amber-500 flex gap-3 text-amber-950"><AlertCircle className="w-6 h-6 shrink-0"/><div><p className="text-xs font-black uppercase text-amber-800">Kundnotering / Meddelande från kund:</p><p className="font-extrabold text-base whitespace-pre-line">{active.customer_note}</p></div></div>}
       {syncBadge(active) && <div className={`inline-block mt-4 px-3 py-2 rounded-lg border text-xs font-bold ${syncBadge(active).color}`}>{syncBadge(active).text}</div>}
+      {active.status === 'done' && <div className="mt-3 max-w-md"><ApiProcessTracker order={active} /></div>}
       <div className="mt-4 pt-3 border-t"><div className="flex justify-between text-xs font-extrabold mb-1.5"><span>Plockstatus: {active.items.filter(it => it.picked).length} av {active.items.length} orderrader klara</span><span>{active.items.length ? Math.round(active.items.filter(it => it.picked).length / active.items.length * 100) : 0}%</span></div><div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden"><div className="h-full bg-indigo-600" style={{ width: `${active.items.length ? active.items.filter(it => it.picked).length / active.items.length * 100 : 0}%` }}/></div></div></section>
       {earlyComplete && <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3"><p className="text-sm font-bold text-amber-950">Det finns fortfarande {active.items.filter(it => !it.picked).length} oplockade rader. Markera hela ordern som klar ändå?</p><div className="flex gap-2"><button className={ui.subtle} onClick={() => setEarlyComplete(false)}>Avbryt</button><button disabled={busy} className={ui.green} onClick={() => complete(active,true)}>Ja, klarmarkera alla</button></div></div>}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start"><section className="bg-white rounded-2xl border-2 border-slate-200 p-4 sm:p-5"><div className="flex justify-between items-center pb-3 mb-3 border-b"><h3 className="font-extrabold flex items-center gap-2"><ClipboardList className="w-5 h-5 text-amber-600"/>Att plocka</h3><span className="bg-amber-100 text-amber-900 rounded-full px-2.5 py-0.5 text-xs font-extrabold">{active.items.filter(it => !it.picked).length} kvar</span></div><div className="space-y-2.5">{active.items.filter(it => !it.picked).map(it => renderItem(active,it,false))}{active.items.every(it => it.picked) && <div className="py-12 text-center bg-emerald-50 border border-dashed border-emerald-300 rounded-xl"><CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto mb-2"/><p className="font-extrabold text-emerald-900">Alla artiklar är plockade!</p></div>}</div></section><section className="bg-white rounded-2xl border-2 border-emerald-200 p-4 sm:p-5"><div className="flex justify-between items-center pb-3 mb-3 border-b"><h3 className="font-extrabold flex items-center gap-2"><ShieldCheck className="w-5 h-5 text-emerald-600"/>Plockade</h3><span className="bg-emerald-100 text-emerald-900 rounded-full px-2.5 py-0.5 text-xs font-extrabold">{active.items.filter(it => it.picked).length} klara</span></div><div className="space-y-2.5">{active.items.filter(it => it.picked).map(it => renderItem(active,it,true))}{!active.items.some(it => it.picked) && <div className="py-12 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl text-xs text-slate-400">Klicka på en vara till vänster när du lagt den i lådan</div>}</div></section></div>
