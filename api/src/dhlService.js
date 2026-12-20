@@ -2,6 +2,10 @@
  * dhlService.js (CommonJS)
  *
  * 1. Builds a DHL Freight Sweden shipment payload from a Cosmos/WooCommerce order.
+ *    Product routing:
+ *      - SE + service_point_id -> 103 (DHL Service Point B2C)
+ *      - SE without service_point_id -> 118 (DHL Hemleverans Paket B2C)
+ *      - Non-SE (International) -> 109 (DHL Parcel Connect International B2C)
  * 2. Calls DHL Print API (`POST /print/printdocuments`) to book shipping & generate the PDF label.
  * 3. Decodes the Base64 PDF string into a raw Node.js `Buffer` (and returns Base64 for storage).
  * 4. Updates WooCommerce order (`PUT /wp-json/wc/v3/orders/:id`) with `tracking_number` and `status: "completed"`.
@@ -67,8 +71,8 @@ function buildDhlShipmentPayload(order, options = {}) {
   const isDomestic = countryCode === 'SE';
 
   const defaultProductCode = isDomestic
-    ? (servicePointId ? '103' : '102')
-    : (process.env.DHL_EU_PRODUCT_CODE || '202');
+    ? (servicePointId ? '103' : '118')
+    : '109';
 
   const productCode = String(options.productCode || order.dhl_product_code || defaultProductCode);
   const totalWeightKg = options.totalWeightKg ?? calculateTotalWeightKg(order.items);
@@ -435,4 +439,3 @@ module.exports = {
   syncOrderToWooCommerce,
   processCompletedOrder,
 };
-
