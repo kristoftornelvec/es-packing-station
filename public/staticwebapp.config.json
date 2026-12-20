@@ -5,6 +5,16 @@
       "allowedRoles": ["anonymous"]
     },
     {
+      "route": "/api/public/overview",
+      "methods": ["GET"],
+      "allowedRoles": ["anonymous"]
+    },
+    {
+      "route": "/api/public/packing-overview",
+      "methods": ["GET"],
+      "allowedRoles": ["anonymous"]
+    },
+    {
       "route": "/api/*",
       "allowedRoles": ["packer", "packadmin"]
     },
