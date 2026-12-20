@@ -61,6 +61,48 @@ function calculateTotalWeightKg(items = []) {
   return Math.max(0.5, Number(sum.toFixed(2)));
 }
 
+const DIALING_CODES = {
+  SE: '46',
+  DK: '45',
+  NO: '47',
+  FI: '358',
+  DE: '49',
+  NL: '31',
+  BE: '32',
+  FR: '33',
+  ES: '34',
+  IT: '39',
+  PL: '48',
+  AT: '43',
+  CH: '41',
+  GB: '44',
+  IE: '353',
+  PT: '351',
+};
+
+function normalizePhone(rawPhone, countryCode) {
+  let clean = String(rawPhone || '').trim().replace(/[^\d+]/g, '');
+  if (!clean) return '';
+
+  // Convert 00 prefix (e.g. 0049176...) to + (e.g. +49176...)
+  if (clean.startsWith('00')) {
+    clean = `+${clean.slice(2)}`;
+  }
+
+  // Already in international + format
+  if (clean.startsWith('+')) {
+    return clean;
+  }
+
+  // Local format starting with 0 (e.g. 0701234567 in SE -> +46701234567)
+  const dialCode = DIALING_CODES[countryCode];
+  if (dialCode && clean.startsWith('0')) {
+    return `+${dialCode}${clean.slice(1)}`;
+  }
+
+  return clean;
+}
+
 function buildDhlShipmentPayload(order, options = {}) {
   const countryCode = String(order.shipping_country || '').trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode)) {
@@ -106,7 +148,7 @@ function buildDhlShipmentPayload(order, options = {}) {
         countryCode,
       },
       email: order.customer_email || '',
-      phone: order.recipient_phone || '',
+      phone: normalizePhone(order.recipient_phone, countryCode),
     },
   ];
 
