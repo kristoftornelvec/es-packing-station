@@ -8,6 +8,27 @@ let cosmos;
 const container = () => (cosmos ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING)).database('packing_db').container('orders');
 const reply = (status, jsonBody) => ({ status, jsonBody });
 const now = () => new Date().toISOString();
+const EDIT_LEASE_MS = 300000;
+const editLocked = d => !!(d.edit_lock?.expires_at_utc && Date.parse(d.edit_lock.expires_at_utc) > Date.now());
+const editOwner = (d,u,p) => editLocked(d) && d.edit_lock.user_id === u.userId && d.edit_lock.packer_id === p.id;
+function validateEdit(body) {
+ const required = ['recipient_name','shipping_address_1','shipping_postcode','shipping_city','shipping_country'];
+ const allowed = [...required,'recipient_phone','customer_note'];
+ const f = body.fields;
+ if (!f || typeof f !== 'object' || Array.isArray(f) || Object.keys(f).some(k => !allowed.includes(k))) return 'INVALID_FIELDS';
+ for (const k of allowed) if (typeof f[k] !== 'string' || f[k].length > (k === 'customer_note' ? 3000 : 300) || (required.includes(k) && !f[k].trim())) return `INVALID_${k}`;
+ if (!/^[A-Za-z]{2}$/.test(f.shipping_country.trim())) return 'INVALID_COUNTRY';
+ if (!Array.isArray(body.items) || !body.items.length || body.items.length > 500) return 'INVALID_ITEMS';
+ const ids = new Set();
+ for (const it of body.items) {
+  if (!it || !it.line_uid || typeof it.line_uid !== 'string' || ids.has(it.line_uid)) return 'INVALID_LINE_UID';
+  ids.add(it.line_uid);
+  if (typeof it.product_name !== 'string' || !it.product_name.trim() || it.product_name.length > 300 || typeof it.sku !== 'string' || it.sku.length > 100) return 'INVALID_PRODUCT';
+  if (!Number.isSafeInteger(it.quantity_to_pack) || it.quantity_to_pack < 1 || it.quantity_to_pack > 10000 || typeof it.requires_weight !== 'boolean') return 'INVALID_ITEM';
+ }
+ return null;
+}
+
 
 // Stockholm midnight expressed in UTC (handles DST using Intl rather than assuming a fixed offset).
 function stockholmDayStartUtc() {
@@ -116,8 +137,33 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
     const next = { ...current };
     const action = body.action;
     const mine = current.assigned_to_id === p.id;
-    // Legacy name-only assignments are never silently treated as verified ownership.
-    // Their current owner must explicitly take over using the new packer ID.
+    if (action === 'edit_start') {
+      if (!['to_pack','packing'].includes(current.status) || (current.status === 'packing' && !mine)) return reply(409,{error:'EDIT_NOT_ALLOWED'});
+      if (editLocked(current) && !editOwner(current,a.user,p)) return reply(423,{error:'ORDER_EDIT_LOCKED'});
+      next.edit_lock = {user_id:a.user.userId,packer_id:p.id,packer_name:p.name,expires_at_utc:new Date(Date.now()+EDIT_LEASE_MS).toISOString()};
+    } else if (action === 'edit_renew') {
+      if (!editOwner(current,a.user,p)) return reply(423,{error:'EDIT_LOCK_EXPIRED'});
+      next.edit_lock = {...current.edit_lock,expires_at_utc:new Date(Date.now()+EDIT_LEASE_MS).toISOString()};
+    } else if (action === 'edit_cancel') {
+      if (!editOwner(current,a.user,p)) return reply(423,{error:'EDIT_LOCK_EXPIRED'});
+      next.edit_lock = null;
+    } else if (action === 'edit_save') {
+      if (!editOwner(current,a.user,p) || !['to_pack','packing'].includes(current.status)) return reply(423,{error:'EDIT_LOCK_EXPIRED'});
+      const invalid = validateEdit(body); if (invalid) return reply(400,{error:invalid});
+      const oldItems = new Map(current.items.map(it=>[it.line_uid,it]));
+      next.items = body.items.map(it=>{
+        const old = oldItems.get(it.line_uid);
+        if (old?.picked && old.quantity_to_pack !== it.quantity_to_pack) throw Error('PICKED_QUANTITY_EDIT');
+        return {...(old||{}),line_uid:it.line_uid,sku:it.sku.trim()||'-',product_name:it.product_name.trim(),quantity_to_pack:it.quantity_to_pack,requires_weight:it.requires_weight,picked:old?.picked??false,actual_weight_kg:old?.actual_weight_kg??null};
+      });
+      const itemError=validateItems(next.items); if(itemError) return reply(400,{error:itemError});
+      for(const [k,v] of Object.entries(body.fields)) next[k]=v.trim();
+      next.shipping_country=next.shipping_country.toUpperCase();
+      next.edit_lock=null;
+      next.last_modified_by=p.name;next.last_modified_by_id=p.id;next.last_modified_at_utc=now();next.last_modification_type='manual_order_edit';
+      next.address_modified_by=p.name;next.address_modified_at_utc=now();
+    } else if (editLocked(current)) return reply(423,{error:'ORDER_EDIT_LOCKED'});
+    else
     if (action === 'claim' || action === 'takeover') {
       if (current.status === 'done') return reply(409, { error: 'ALREADY_DONE' });
       if (action === 'claim' && current.status !== 'to_pack' && !mine) return reply(409, { error: 'ALREADY_CLAIMED' });
@@ -195,7 +241,7 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
     }
 
     return reply(200, normalizeLines(resource));
-  } catch (e) { if (e.message === 'INVALID_SPLIT_PARENT') return reply(400, { error: e.message }); return failure(ctx, e, 'saveOrder'); }
+  } catch (e) { if (e.message === 'PICKED_QUANTITY_EDIT') return reply(400,{error:e.message}); if (e.message === 'INVALID_SPLIT_PARENT') return reply(400, { error: e.message }); return failure(ctx, e, 'saveOrder'); }
 }});
 
 app.http('getPackers', { methods: ['GET'], authLevel: 'anonymous', route: 'packers', handler: async (req, ctx) => {
