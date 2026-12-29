@@ -201,6 +201,7 @@ export default function App() {
   const [editingPinId, setEditingPinId] = useState(null);
   const [editingPin, setEditingPin] = useState('');
   const [confirmation, setConfirmation] = useState(null);
+  const [wooPreview, setWooPreview] = useState(null);
   const [editingOrderId, setEditingOrderId] = useState(null);
   const [editFields, setEditFields] = useState({});
   const [editItems, setEditItems] = useState([]);
@@ -467,6 +468,25 @@ export default function App() {
   };
   const confirmAction = async () => { const action = confirmation?.run; setConfirmation(null); if (action) await action(); };
 
+  const previewWooOrder = async o => {
+    setBusy(true);
+    try {
+      const result = await api('api/orders/woo-preview', { method: 'POST', headers: { 'x-packer-session': session }, body: JSON.stringify({ id: o.id, _etag: o._etag }) });
+      setWooPreview({ ...result, id: o.id, order_number: o.order_number });
+    } catch (e) { notice(`WooCommerce: ${e.message}`, 'error'); }
+    finally { setBusy(false); }
+  };
+  const applyWooOrder = async () => {
+    if (!wooPreview) return;
+    setBusy(true);
+    try {
+      await api('api/orders/woo-apply', { method: 'POST', headers: { 'x-packer-session': session }, body: JSON.stringify({ id: wooPreview.id, _etag: wooPreview._etag, fingerprint: wooPreview.fingerprint }) });
+      setWooPreview(null);
+      await refreshOrders();
+      notice('Orderrader synkade från WooCommerce. Ordern är fortfarande blockerad.');
+    } catch (e) { setWooPreview(null); notice(`Synk misslyckades: ${e.message}. Förhandsgranska igen.`, 'error'); }
+    finally { setBusy(false); }
+  };
   const renderCard = o => {
     const total = o.items.reduce((sum, it) => sum + Number(it.quantity_to_pack || 0), 0), done = o.items.filter(it => it.picked).reduce((sum, it) => sum + Number(it.quantity_to_pack || 0), 0);
     const other = o.status === 'packing' && o.assigned_to_id !== selectedId;
@@ -483,7 +503,7 @@ export default function App() {
       <div className="flex items-center justify-between gap-2 pt-2"><span className={`text-xs font-semibold ${o.status === 'packing' ? 'text-indigo-700' : 'text-slate-500'}`}>{o.status === 'packing' ? `Plockat: ${done} / ${total} st` : `${o.items.length} rader (${total} st)`}</span><div className="flex gap-1.5">
         {o.status === 'to_pack' && <button disabled={busy || blocked || isEditLocked(o)} className={ui.dark} onClick={() => claim(o)}><Play className="w-3.5 h-3.5"/>Plocka order</button>}
         {o.status === 'packing' && <button disabled={busy || blocked} className={`${ui.dark} ${other ? '!bg-indigo-50 !text-indigo-800 border border-indigo-300 hover:!bg-indigo-100' : '!bg-indigo-600 hover:!bg-indigo-700'}`} onClick={() => claim(o, other)}>{other ? 'Ta över / Öppna' : 'Fortsätt packa'}<ArrowRight className="w-3.5 h-3.5"/></button>}
-        {blocked && admin && <button disabled={busy} className={ui.subtle} onClick={() => unblockOrder(o)}>Avblockera order</button>}{o.status === 'done' && <>{(o.label_url || o.label_base64) && <button className={ui.dark} onClick={() => { if (!printLabel(o)) notice('Kunde inte öppna fraktsedeln.', 'error'); }}><Printer className="w-3.5 h-3.5"/>Fraktsedel</button>}{admin && <button disabled={busy} className={ui.subtle} onClick={() => setConfirmation({ title: 'Öppna klar order igen?', message: `Order #${o.order_number} öppnas för kontroll. WooCommerce påverkas inte automatiskt.`, label: 'Ja, öppna igen', color: 'amber', run: async () => { if (await mutate(o, 'reopen')) { setOrderId(o.id); setTab('worker'); } } })}><RotateCcw className="w-3.5 h-3.5"/>Öppna igen</button>}</>}
+        {blocked && admin && <button disabled={busy} className={ui.subtle} onClick={() => previewWooOrder(o)}>Synka från WooCommerce</button>}{blocked && admin && <button disabled={busy} className={ui.subtle} onClick={() => unblockOrder(o)}>Avblockera order</button>}{o.status === 'done' && <>{(o.label_url || o.label_base64) && <button className={ui.dark} onClick={() => { if (!printLabel(o)) notice('Kunde inte öppna fraktsedeln.', 'error'); }}><Printer className="w-3.5 h-3.5"/>Fraktsedel</button>}{admin && <button disabled={busy} className={ui.subtle} onClick={() => setConfirmation({ title: 'Öppna klar order igen?', message: `Order #${o.order_number} öppnas för kontroll. WooCommerce påverkas inte automatiskt.`, label: 'Ja, öppna igen', color: 'amber', run: async () => { if (await mutate(o, 'reopen')) { setOrderId(o.id); setTab('worker'); } } })}><RotateCcw className="w-3.5 h-3.5"/>Öppna igen</button>}</>}
       </div></div>
     </article>;
   };
@@ -554,6 +574,7 @@ export default function App() {
     {challenge && <div role="dialog" aria-modal="true" aria-label="Ange PIN-kod" className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"><form className="bg-white rounded-2xl border max-w-sm w-full p-6 shadow-xl space-y-4" onSubmit={e => { e.preventDefault(); selectPacker(challenge,pin); }}><div className="flex gap-2 items-center"><div className="bg-amber-100 text-amber-800 rounded-lg p-2"><Lock className="w-4 h-4"/></div><h3 className="font-extrabold">Ange PIN-kod</h3></div><p className="text-xs text-slate-600">Ange den 4-siffriga PIN-koden för <b>{challenge.name}</b>.</p><input ref={pinRef} type="password" inputMode="numeric" maxLength={4} className="w-full text-center text-2xl font-mono font-black tracking-[0.5em] py-3 rounded-xl border-2 border-slate-300 focus:border-indigo-600" value={pin} onChange={e => { setPin(e.target.value.replace(/\D/g,'').slice(0,4)); setPinError(''); }}/>{pinError && <p role="alert" className="bg-red-50 border border-red-200 rounded-lg p-2 text-xs font-bold text-red-700">{pinError}</p>}<div className="flex justify-end gap-2"><button type="button" className={ui.subtle} onClick={() => setChallenge(null)}>Avbryt</button><button disabled={pin.length !== 4} className={ui.dark}>Bekräfta PIN</button></div></form></div>}
     {importOpen && admin && <div role="dialog" aria-modal="true" aria-label="Importera order" className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"><div className="bg-white rounded-2xl border max-w-xl w-full p-6 shadow-xl"><h3 className="text-lg font-extrabold mb-3">Importera ordrar från warehouse.packing_queue</h3><p className="text-xs text-slate-600 mb-3">Klistra in JSON-array. Befintliga ordrar skrivs inte över.</p><textarea rows={7} className="w-full p-3 rounded-xl border border-slate-300 font-mono text-xs" value={importText} onChange={e => setImportText(e.target.value)}/><div className="flex justify-end gap-2 mt-4"><button className={ui.subtle} onClick={() => setImportOpen(false)}>Avbryt</button><button disabled={busy} className={ui.dark} onClick={importOrders}>Importera</button></div></div></div>}
     {blockDialog && admin && <div role="dialog" aria-modal="true" aria-label="Blockera order" className="fixed inset-0 z-[60] bg-slate-900/60 flex items-center justify-center p-4"><div className="bg-white rounded-xl p-6 w-full max-w-md space-y-4"><h3 className="text-lg font-extrabold">Blockera order</h3><p className="text-sm">Ordern kan inte packas förrän PackAdmin avblockerar den. Osparade ändringar i redigeraren sparas inte.</p><label className="block text-sm font-bold">Anledning<textarea rows={3} maxLength={500} value={blockReason} onChange={e => setBlockReason(e.target.value)} className={`${ui.input} block w-full mt-2`} /></label><div className="flex justify-end gap-2"><button className={ui.subtle} onClick={() => setBlockDialog(null)}>Avbryt</button><button disabled={busy || !blockReason.trim()} className="px-4 py-2 rounded-lg bg-red-700 text-white font-bold disabled:opacity-40" onClick={blockOrder}>Bekräfta blockering</button></div></div></div>}
+      {wooPreview && <div role="dialog" aria-modal="true" className="fixed inset-0 z-[70] bg-slate-900/60 flex items-center justify-center p-4"><div className="bg-white rounded-2xl p-6 w-full max-w-xl max-h-[85vh] overflow-auto shadow-xl"><h3 className="font-extrabold text-lg">Synka order #{wooPreview.order_number} från WooCommerce?</h3><p className="text-sm text-slate-600 my-3">Endast artiklar och antal importeras till Cosmos DB. WooCommerce ändras inte. Ordern förblir blockerad.</p><div className="space-y-2">{wooPreview.changes.length ? wooPreview.changes.map((c,i) => <div key={i} className="border rounded-lg p-2 text-sm"><b>{c.kind === 'added' ? 'Tillagd' : c.kind === 'removed' ? 'Borttagen' : 'Ändrad'}:</b> {c.name} ({c.before} → {c.after})</div>) : <p>Inga ändringar hittades.</p>}</div><p className="text-xs text-amber-800 mt-3">Ändrade antal återställer plockstatus för berörda rader.</p><div className="flex justify-end gap-2 mt-5"><button className={ui.subtle} disabled={busy} onClick={() => setWooPreview(null)}>Avbryt</button><button className={ui.dark} disabled={busy || !wooPreview.changes.length} onClick={applyWooOrder}>Bekräfta synkronisering</button></div></div></div>}
       {confirmation && <div role="dialog" aria-modal="true" aria-labelledby="confirm-title" className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4"><div className="bg-white rounded-2xl border max-w-md w-full p-6 shadow-xl"><div className="flex gap-3"><div className={`p-2 rounded-xl self-start ${confirmation.color === 'red' ? 'bg-red-100 text-red-700' : 'bg-indigo-100 text-indigo-700'}`}><AlertCircle className="w-5 h-5"/></div><div><h3 id="confirm-title" className="font-extrabold">{confirmation.title}</h3><p className="text-sm text-slate-600 mt-2">{confirmation.message}</p></div></div><div className="flex justify-end gap-2 mt-6"><button className={ui.subtle} onClick={() => setConfirmation(null)}>Avbryt</button><button disabled={busy} className={`${ui.dark} ${confirmation.color === 'red' ? '!bg-red-600' : '!bg-indigo-600'}`} onClick={confirmAction}>{confirmation.label}</button></div></div></div>}
   </div>;
 }

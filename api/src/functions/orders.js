@@ -409,3 +409,68 @@ app.http('savePackingLanes', { methods: ['POST'], authLevel: 'anonymous', route:
     return reply(500, { error: 'LANE_SAVE_FAILED', stage: 'COSMOS_WRITE', cosmos_status: Number.isFinite(status) ? status : null });
   }
 }});
+
+
+// Manual, one-way import: WooCommerce is read-only. No customer data is imported.
+async function wooImportSnapshot(order) {
+ const store = (process.env.WC_STORE_URL || process.env.WC_BASE_URL || '').replace(/\/+$/, '');
+ const ck = process.env.WC_CONSUMER_KEY, cs = process.env.WC_CONSUMER_SECRET;
+ if (!store.startsWith('https://') || !ck || !cs) throw Error('WOOCOMMERCE_NOT_CONFIGURED');
+ const url = `${store}/wp-json/wc/v3/orders/${encodeURIComponent(order.order_id || order.id)}`;
+ const wc = await wcRequest(url, 'GET', `Basic ${Buffer.from(`${ck}:${cs}`).toString('base64')}`);
+ if (String(wc.id) !== String(order.order_id || order.id) || !Array.isArray(wc.line_items)) throw Error('INVALID_WOOCOMMERCE_ORDER');
+ const lines = wc.line_items.map(x => ({ wc_line_item_id: Number(x.id), wc_product_id: Number(x.product_id || 0), wc_variation_id: Number(x.variation_id || 0), sku: String(x.sku || ''), product_name: String(x.name || ''), quantity_to_pack: Number(x.quantity) }));
+ if (!lines.length || lines.length > 500 || lines.some(x => !Number.isSafeInteger(x.wc_line_item_id) || x.wc_line_item_id <= 0 || !x.product_name || !Number.isSafeInteger(x.quantity_to_pack) || x.quantity_to_pack < 1 || x.quantity_to_pack > 10000)) throw Error('INVALID_WOOCOMMERCE_LINES');
+ if (new Set(lines.map(x => x.wc_line_item_id)).size !== lines.length) throw Error('DUPLICATE_WC_LINE_ID');
+ const existing = normalizeLines(order).items;
+ const used = new Set();
+ const items = lines.map(x => {
+   let candidates = existing.filter(y => !used.has(y.line_uid) && Number(y.wc_line_item_id) === x.wc_line_item_id);
+   if (!candidates.length && x.sku) candidates = existing.filter(y => !used.has(y.line_uid) && !y.wc_line_item_id && String(y.sku || '') === x.sku);
+   // Reject ambiguous legacy SKU matching rather than risk carrying picked state to wrong line.
+   if (candidates.length > 1) throw Error('AMBIGUOUS_SKU_MATCH');
+   const old = candidates[0];
+   if (old) used.add(old.line_uid);
+   const same = old && Number(old.quantity_to_pack) === x.quantity_to_pack && String(old.sku || '') === x.sku;
+   return { ...(old || {}), ...x, line_uid: old?.line_uid || `wc-${x.wc_line_item_id}`, requires_weight: old?.requires_weight ?? false, picked: same ? !!old.picked : false, actual_weight_kg: same ? old.actual_weight_kg : null };
+ });
+ const changes = [
+  ...items.filter(x => !existing.some(y => y.line_uid === x.line_uid)).map(x => ({ kind: 'added', name: x.product_name, before: 0, after: x.quantity_to_pack })),
+  ...items.filter(x => existing.some(y => y.line_uid === x.line_uid && (Number(y.quantity_to_pack) !== x.quantity_to_pack || y.product_name !== x.product_name || String(y.sku || '') !== x.sku))).map(x => ({ kind: 'changed', name: x.product_name, before: existing.find(y => y.line_uid === x.line_uid).quantity_to_pack, after: x.quantity_to_pack })),
+  ...existing.filter(y => !used.has(y.line_uid)).map(y => ({ kind: 'removed', name: y.product_name, before: y.quantity_to_pack, after: 0 }))
+ ];
+ const fingerprint = crypto.createHash('sha256').update(JSON.stringify(lines)).digest('hex');
+ return { items, changes, fingerprint };
+}
+app.http('previewBlockedWooOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'orders/woo-preview', handler: async (req, ctx) => {
+ const a = auth(req, true); if (a.error) return a.error;
+ try {
+  if (!await packerSession(req, a.user)) return reply(403, { error: 'PACKER_SESSION_REQUIRED' });
+  const body = await req.json(); if (!body?.id || !body?._etag) return reply(428, { error: 'ID_AND_ETAG_REQUIRED' });
+  const { resource: order } = await container().item(String(body.id), String(body.id)).read();
+  if (!order) return reply(404, { error: 'NOT_FOUND' });
+  if (!order.blocked || !['to_pack','packing'].includes(order.status)) return reply(409, { error: 'BLOCKED_ACTIVE_ORDER_REQUIRED' });
+  if (order._etag !== body._etag) return reply(409, { error: 'CONFLICT' });
+  if (editLocked(order)) return reply(423, { error: 'ORDER_EDIT_LOCKED' });
+  const snap = await wooImportSnapshot(order);
+  return reply(200, { changes: snap.changes, fingerprint: snap.fingerprint, _etag: order._etag });
+ } catch (e) { ctx.error('Woo preview failed', e); return reply(502, { error: 'WOO_PREVIEW_FAILED', detail: e.message }); }
+}});
+app.http('applyBlockedWooOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'orders/woo-apply', handler: async (req, ctx) => {
+ const a = auth(req, true); if (a.error) return a.error;
+ try {
+  if (!await packerSession(req, a.user)) return reply(403, { error: 'PACKER_SESSION_REQUIRED' });
+  const body = await req.json(); if (!body?.id || !body?._etag || !/^[a-f0-9]{64}$/.test(body.fingerprint || '')) return reply(428, { error: 'PREVIEW_REQUIRED' });
+  const id = String(body.id), { resource: order } = await container().item(id, id).read();
+  if (!order) return reply(404, { error: 'NOT_FOUND' });
+  if (!order.blocked || !['to_pack','packing'].includes(order.status)) return reply(409, { error: 'BLOCKED_ACTIVE_ORDER_REQUIRED' });
+  if (order._etag !== body._etag) return reply(409, { error: 'CONFLICT' });
+  if (editLocked(order)) return reply(423, { error: 'ORDER_EDIT_LOCKED' });
+  const snap = await wooImportSnapshot(order);
+  if (snap.fingerprint !== body.fingerprint) return reply(409, { error: 'WOOCOMMERCE_CHANGED_REPREVIEW' });
+  if (!snap.changes.length) return reply(200, { ok: true, unchanged: true });
+  const updated = { ...order, items: snap.items, woo_items_imported_at_utc: now(), woo_items_imported_by: a.user.userId };
+  const { resource } = await container().item(id, id).replace(updated, { accessCondition: { type: 'IfMatch', condition: order._etag } });
+  return reply(200, { ok: true, _etag: resource._etag, changes: snap.changes });
+ } catch (e) { if (e.code === 412) return reply(409, { error: 'CONFLICT' }); ctx.error('Woo import failed', e); return reply(502, { error: 'WOO_IMPORT_FAILED', detail: e.message }); }
+}});
