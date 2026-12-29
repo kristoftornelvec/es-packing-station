@@ -26,7 +26,7 @@ app.http('getPublicPackingOverview', {
   methods: ['GET'], authLevel: 'anonymous', route: 'public/packing-overview',
   handler: async (_req, context) => {
     try {
-      const query = {query: `SELECT c.id,c.order_number,c.status,c.assigned_to,c.recipient_name,c.items,c.order_created_utc FROM c WHERE c.status = 'packing' AND IS_DEFINED(c.assigned_to) AND NOT IS_NULL(c.assigned_to)`};
+      const query = {query: `SELECT c.id,c.order_number,c.status,c.assigned_to,c.recipient_name,c.items,c.order_created_utc FROM c WHERE c.status = 'packing' AND IS_DEFINED(c.assigned_to) AND NOT IS_NULL(c.assigned_to) AND (NOT IS_DEFINED(c.blocked) OR c.blocked = false)`};
         const {resources} = await getContainer().items.query(query).fetchAll();
         const orders = resources.filter(d=>String(d.assigned_to||'').trim()).map(d=>{
           const parts=String(d.recipient_name||'').trim().split(/\s+/).filter(Boolean);

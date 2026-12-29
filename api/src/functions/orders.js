@@ -95,7 +95,7 @@ app.http('getOrders', { methods: ['GET'], authLevel: 'anonymous', route: 'orders
   const a = auth(req); if (a.error) return a.error;
   try {
     const cutoff = stockholmDayStartUtc();
-    const { resources } = await container().items.query({ query: `SELECT * FROM c WHERE c.id != 'packers_config' AND (c.status = 'to_pack' OR c.status = 'packing' OR (c.status = 'done' AND c.completed_at_utc >= @cutoff)) ORDER BY c.order_created_utc ASC`, parameters: [{ name: '@cutoff', value: cutoff }] }).fetchAll();
+    const { resources } = await container().items.query({ query: `SELECT * FROM c WHERE c.id != 'packers_config' AND c.id != 'packing_overview_lanes' AND (c.status = 'to_pack' OR c.status = 'packing' OR (c.status = 'done' AND c.completed_at_utc >= @cutoff)) ORDER BY c.order_created_utc ASC`, parameters: [{ name: '@cutoff', value: cutoff }] }).fetchAll();
     return reply(200, resources.map(normalizeLines));
   } catch (e) { return failure(ctx, e, 'getOrders'); }
 }});
@@ -137,6 +137,28 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
     const next = { ...current };
     const action = body.action;
     const mine = current.assigned_to_id === p.id;
+    // A persistent administrative hold is independent of the short editing lease.
+    if (action === 'block' || action === 'unblock') {
+      if (!admin(a.user)) return reply(403, { error: 'ADMIN_REQUIRED' });
+      if (action === 'block') {
+        if (!['to_pack', 'packing'].includes(current.status)) return reply(409, { error: 'BLOCK_NOT_ALLOWED' });
+        if (editLocked(current) && !editOwner(current, a.user, p)) return reply(423, { error: 'ORDER_EDIT_LOCKED' });
+        const reason = body.reason;
+        if (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500) return reply(400, { error: 'BLOCK_REASON_REQUIRED' });
+        next.blocked = true;
+        next.block_reason = reason.trim();
+        next.blocked_at_utc = now();
+        next.blocked_by = a.user.userId;
+        next.edit_lock = null;
+      } else {
+        if (!current.blocked) return reply(409, { error: 'NOT_BLOCKED' });
+        next.blocked = false;
+        next.block_reason = null;
+        next.unblocked_at_utc = now();
+        next.unblocked_by = a.user.userId;
+      }
+    } else if (current.blocked && action !== 'edit_cancel') return reply(423, { error: 'ORDER_BLOCKED' });
+    else 
     if (action === 'edit_start') {
       if (!['to_pack','packing'].includes(current.status) || (current.status === 'packing' && !mine)) return reply(409,{error:'EDIT_NOT_ALLOWED'});
       if (editLocked(current) && !editOwner(current,a.user,p)) return reply(423,{error:'ORDER_EDIT_LOCKED'});
