@@ -43,21 +43,28 @@ app.http('getPublicPackingOverview', {
           };
         });
         orders.sort((a,b)=>a.packer.localeCompare(b.packer,'sv'));
-        // Configure five permanent packer identifiers in Azure environment variable PUBLIC_PACKER_LANES.
-        // Example: Anna,Bo,Carl,Dina,Erik (must match assigned_to exactly).
-        let config;
-          try { config = (await getContainer().item('packing_overview_lanes','packing_overview_lanes').read()).resource; }
-          catch (e) { if (e.code !== 404) throw e; config = { lanes: [null,null,null,null,null] }; }
-          let packersConfig;
-          try { packersConfig = (await getContainer().item('packers_config','packers_config').read()).resource; }
-          catch (e) { if (e.code !== 404) throw e; packersConfig = { packers: [] }; }
-          const names = new Map((packersConfig.packers || []).map(p => [p.id, p.name]));
-          const fixedLanes = Array.from({length:5}, (_,i) => names.get(config.lanes?.[i]) || null);
+        // Lane configuration is optional for rendering active orders.
+        // If its lookup fails, keep the overview available and report a generic warning.
+        let fixedLanes = [null,null,null,null,null];
+        let laneConfigUnavailable = false;
+        try {
+          const result = await getContainer().item('packing_overview_lanes','packing_overview_lanes').read();
+          const ids = result.resource?.lanes;
+          if (Array.isArray(ids) && ids.some(Boolean)) {
+            const rosterResult = await getContainer().item('packers_config','packers_config').read();
+            const names = new Map((rosterResult.resource?.packers || []).map(p => [p.id, p.name]));
+            fixedLanes = Array.from({length:5}, (_,i) => names.get(ids[i]) || null);
+          }
+        } catch (e) {
+          // Do not make the public order overview unavailable because of lane settings.
+          laneConfigUnavailable = true;
+          context.warn('Public lane configuration unavailable', e?.code || e?.statusCode || e?.message);
+        }
         const activePackers=[...new Set(orders.map(o=>o.packer))];
       return {
         status: 200,
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
-        jsonBody: { updated_at_utc: new Date().toISOString(), active_packer_count: activePackers.length, fixed_lanes: fixedLanes, orders }
+        jsonBody: { updated_at_utc: new Date().toISOString(), active_packer_count: activePackers.length, fixed_lanes: fixedLanes, lane_config_unavailable: laneConfigUnavailable, orders }
       };
     } catch (err) {
       context.error('Public overview read failed', err);
