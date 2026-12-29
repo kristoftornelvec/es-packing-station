@@ -341,3 +341,37 @@ app.timer('syncPendingWooOrders', { schedule: '0 * * * * *', handler: async (_ti
     } catch (e) { ctx.warn(`Woo sync ${order.id}: ${e.message}`); }
   } catch (e) { ctx.error('Woo sync timer', e); }
 }});
+
+// Permanent public overview lane configuration. Never resets at midnight.
+const LANES_ID = 'packing_overview_lanes';
+async function laneConfig() {
+  try { return (await container().item(LANES_ID, LANES_ID).read()).resource; }
+  catch (e) { if (e.code === 404) return { id: LANES_ID, lanes: [null,null,null,null,null] }; throw e; }
+}
+app.http('getPackingLanes', { methods: ['GET'], authLevel: 'anonymous', route: 'packing-lanes', handler: async (req, ctx) => {
+  const a = auth(req); if (a.error) return a.error;
+  try { const d = await laneConfig(); return reply(200, { lanes: d.lanes || [null,null,null,null,null], _etag: d._etag || null }); }
+  catch (e) { return failure(ctx, e, 'getPackingLanes'); }
+}});
+app.http('savePackingLanes', { methods: ['POST'], authLevel: 'anonymous', route: 'packing-lanes', handler: async (req, ctx) => {
+  const a = auth(req); if (a.error) return a.error;
+  try {
+    // Both packer and packadmin may assign lanes, but never manage PINs via this route.
+    if (!a.user.userRoles.some(r => r === 'packer' || r === 'packadmin')) return reply(403, { error: 'ROLE_REQUIRED' });
+    const body = await req.json();
+    if (!Array.isArray(body.lanes) || body.lanes.length !== 5) return reply(400, { error: 'FIVE_LANES_REQUIRED' });
+    const rosterDoc = await roster();
+    const known = new Set((rosterDoc.packers || []).map(p => p.id));
+    const lanes = body.lanes.map(id => id === '' || id == null ? null : id);
+    if (lanes.some(id => id !== null && (typeof id !== 'string' || !known.has(id)))) return reply(400, { error: 'INVALID_PACKER' });
+    const assigned = lanes.filter(Boolean);
+    if (new Set(assigned).size !== assigned.length) return reply(400, { error: 'DUPLICATE_PACKER' });
+    const old = await laneConfig();
+    if ((old._etag || null) !== (body._etag || null)) return reply(409, { error: 'LANES_CONFLICT' });
+    const doc = { id: LANES_ID, doc_type: 'config', lanes, updated_at_utc: now(), updated_by: a.user.userId };
+    const resource = old._etag
+      ? (await container().item(LANES_ID, LANES_ID).replace(doc, { accessCondition: { type: 'IfMatch', condition: old._etag } })).resource
+      : (await container().items.create(doc)).resource;
+    return reply(200, { lanes: resource.lanes, _etag: resource._etag });
+  } catch (e) { return failure(ctx, e, 'savePackingLanes'); }
+}});

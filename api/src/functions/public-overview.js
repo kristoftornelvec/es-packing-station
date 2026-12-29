@@ -45,7 +45,14 @@ app.http('getPublicPackingOverview', {
         orders.sort((a,b)=>a.packer.localeCompare(b.packer,'sv'));
         // Configure five permanent packer identifiers in Azure environment variable PUBLIC_PACKER_LANES.
         // Example: Anna,Bo,Carl,Dina,Erik (must match assigned_to exactly).
-        const fixedLanes = String(process.env.PUBLIC_PACKER_LANES || '').split(',').map(x=>x.trim()).filter(Boolean).slice(0,5);
+        let config;
+          try { config = (await getContainer().item('packing_overview_lanes','packing_overview_lanes').read()).resource; }
+          catch (e) { if (e.code !== 404) throw e; config = { lanes: [null,null,null,null,null] }; }
+          let packersConfig;
+          try { packersConfig = (await getContainer().item('packers_config','packers_config').read()).resource; }
+          catch (e) { if (e.code !== 404) throw e; packersConfig = { packers: [] }; }
+          const names = new Map((packersConfig.packers || []).map(p => [p.id, p.name]));
+          const fixedLanes = Array.from({length:5}, (_,i) => names.get(config.lanes?.[i]) || null);
         const activePackers=[...new Set(orders.map(o=>o.packer))];
       return {
         status: 200,
