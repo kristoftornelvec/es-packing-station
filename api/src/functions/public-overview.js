@@ -8,6 +8,19 @@ const path = require('node:path');
 let client;
 const getContainer = () => (client ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING))
   .database('packing_db').container('orders');
+function maskName(value) {
+  const chars = Array.from(String(value ?? '').trim());
+  const n = chars.length;
+  if (!n) return '';
+  if (n === 1) return '*';
+  if (n === 2) return chars[0] + '*';
+  if (n === 3) return chars[0] + '**';
+  return chars.slice(0, 2).join('') + '*'.repeat(n - 3) + chars[n - 1];
+}
+function safeQuantity(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(999999, Math.floor(n)) : 0;
+}
 function stockholmMidnightUtc() {
   const now = new Date();
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
@@ -26,7 +39,7 @@ app.http('getPublicPackingOverview', {
     try {
       const query = {
         query: `SELECT c.order_number, c.id, c.status, c.order_created_utc, c.completed_at_utc,
-                 c.items, c.wc_sync_status
+                 c.items, c.shipping, c.billing, c.customer, c.customer_name, c.first_name, c.last_name
                  FROM c WHERE c.id != 'packers_config'
                  AND (c.status IN ('to_pack','packing') OR
                       (c.status = 'done' AND c.completed_at_utc >= @cutoff))`,
@@ -36,9 +49,19 @@ app.http('getPublicPackingOverview', {
       const allowed = new Set(['to_pack', 'packing', 'done']);
       const orders = resources.filter(d => allowed.has(d.status)).map(d => {
         const lines = Array.isArray(d.items) ? d.items.filter(Boolean) : [];
-        const units = lines.reduce((n, it) => n + (Number.isFinite(+it.quantity_to_pack) && +it.quantity_to_pack > 0 ? +it.quantity_to_pack : 0), 0);
-        const pickedUnits = lines.filter(it => it.picked === true).reduce((n, it) => n + (Number.isFinite(+it.quantity_to_pack) && +it.quantity_to_pack > 0 ? +it.quantity_to_pack : 0), 0);
+        const units = lines.reduce((n, it) => n + safeQuantity(it.quantity_to_pack ?? it.quantity), 0);
+        const pickedUnits = lines.filter(it => it.picked === true).reduce((n, it) => n + safeQuantity(it.quantity_to_pack ?? it.quantity), 0);
+        const person = d.shipping || d.billing || d.customer || {};
+        const full = String(d.customer_name || '').trim().split(/\s+/);
+        const first = person.first_name ?? d.first_name ?? (full.length > 1 ? full[0] : '');
+        const last = person.last_name ?? d.last_name ?? (full.length > 1 ? full.slice(1).join(' ') : '');
         return {
+          customer_masked: [maskName(first), maskName(last)].filter(Boolean).join(' '),
+          items: lines.map(it => ({
+            name: String(it.name ?? it.product_name ?? it.title ?? 'Artikel').slice(0, 140),
+            quantity: safeQuantity(it.quantity_to_pack ?? it.quantity),
+            picked: it.picked === true
+          })),
           order_number: String(d.order_number || d.id).slice(0, 50),
           status: d.status,
           total_lines: lines.length,
