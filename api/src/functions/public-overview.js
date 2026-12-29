@@ -8,12 +8,8 @@ const path = require('node:path');
 let client;
 const getContainer = () => (client ||= new CosmosClient(process.env.COSMOS_CONNECTION_STRING))
   .database('packing_db').container('orders');
-function maskName(value) {
- const c=Array.from(String(value||'').trim()), n=c.length;
- if(!n)return ''; if(n===1)return '*'; if(n===2)return c[0]+'*'; if(n===3)return c[0]+'**';
- return c.slice(0,2).join('')+'*'.repeat(n-3)+c[n-1];
-}
-function quantity(v){const n=Number(v);return Number.isFinite(n)&&n>0?Math.floor(n):0;}
+function maskName(v){const c=Array.from(String(v||'').trim()),n=c.length;if(!n)return '';if(n===1)return '*';if(n===2)return c[0]+'*';if(n===3)return c[0]+'**';return c.slice(0,2).join('')+'*'.repeat(n-3)+c[n-1];}
+function safeQuantity(v){const n=Number(v);return Number.isFinite(n)&&n>0?Math.floor(n):0;}
 function stockholmMidnightUtc() {
   const now = new Date();
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
@@ -30,44 +26,31 @@ app.http('getPublicPackingOverview', {
   methods: ['GET'], authLevel: 'anonymous', route: 'public/packing-overview',
   handler: async (_req, context) => {
     try {
-      const query = {
-        query: `SELECT c.order_number, c.id, c.status, c.order_created_utc, c.completed_at_utc,
-                 c.items, c.recipient_name
-                 FROM c WHERE c.id != 'packers_config'
-                 AND (c.status IN ('to_pack','packing') OR
-                      (c.status = 'done' AND c.completed_at_utc >= @cutoff))`,
-        parameters: [{ name: '@cutoff', value: stockholmMidnightUtc() }]
-      };
-      const { resources } = await getContainer().items.query(query).fetchAll();
-      const allowed = new Set(['to_pack', 'packing', 'done']);
-      const orders = resources.filter(d => allowed.has(d.status)).map(d => {
-        const lines = Array.isArray(d.items) ? d.items.filter(Boolean) : [];
-        const units = lines.reduce((n, it) => n + (Number.isFinite(+it.quantity_to_pack) && +it.quantity_to_pack > 0 ? +it.quantity_to_pack : 0), 0);
-        const pickedUnits = lines.filter(it => it.picked === true).reduce((n, it) => n + (Number.isFinite(+it.quantity_to_pack) && +it.quantity_to_pack > 0 ? +it.quantity_to_pack : 0), 0);
-        const nameParts=String(d.recipient_name||'').trim().split(/\s+/).filter(Boolean);
-        const first=nameParts.shift()||'';
-        const last=nameParts.join(' ');
-        return {
-          customer_masked:[maskName(first),maskName(last)].filter(Boolean).join(' '),
-          items:lines.map(it=>({name:String(it.product_name||it.name||'Artikel').slice(0,140),quantity:quantity(it.quantity_to_pack??it.quantity),picked:it.picked===true})),
-          order_number: String(d.order_number || d.id).slice(0, 50),
-          status: d.status,
-          total_lines: lines.length,
-          picked_lines: lines.filter(it => it.picked === true).length,
-          total_units: units,
-          picked_units: pickedUnits,
-          created_at_utc: d.order_created_utc || null,
-          completed_at_utc: d.status === 'done' ? d.completed_at_utc || null : null,
-          // Only masked name and approved product fields are returned.
-        };
-      });
-      orders.sort((a, b) => String(a.created_at_utc || '').localeCompare(String(b.created_at_utc || '')));
-      const counts = { to_pack: 0, packing: 0, done: 0 };
-      for (const o of orders) counts[o.status]++;
+      const query = {query: `SELECT c.id,c.order_number,c.status,c.assigned_to,c.recipient_name,c.items,c.order_created_utc FROM c WHERE c.status = 'packing' AND IS_DEFINED(c.assigned_to) AND NOT IS_NULL(c.assigned_to)`};
+        const {resources} = await getContainer().items.query(query).fetchAll();
+        const orders = resources.filter(d=>String(d.assigned_to||'').trim()).map(d=>{
+          const parts=String(d.recipient_name||'').trim().split(/\s+/).filter(Boolean);
+          const first=parts.shift()||'', last=parts.join(' ');
+          const lines=Array.isArray(d.items)?d.items.filter(Boolean):[];
+          return {
+            order_number:String(d.order_number||d.id).slice(0,50),
+            packer:String(d.assigned_to).slice(0,80),
+            customer_masked:[maskName(first),maskName(last)].filter(Boolean).join(' '),
+            items:lines.map(it=>({name:String(it.product_name||it.name||'Artikel').slice(0,140),quantity:safeQuantity(it.quantity_to_pack??it.quantity),picked:it.picked===true})),
+            total_lines:lines.length,picked_lines:lines.filter(it=>it.picked===true).length,
+            total_units:lines.reduce((n,it)=>n+safeQuantity(it.quantity_to_pack??it.quantity),0),
+            picked_units:lines.filter(it=>it.picked===true).reduce((n,it)=>n+safeQuantity(it.quantity_to_pack??it.quantity),0)
+          };
+        });
+        orders.sort((a,b)=>a.packer.localeCompare(b.packer,'sv'));
+        // Configure five permanent packer identifiers in Azure environment variable PUBLIC_PACKER_LANES.
+        // Example: Anna,Bo,Carl,Dina,Erik (must match assigned_to exactly).
+        const fixedLanes = String(process.env.PUBLIC_PACKER_LANES || '').split(',').map(x=>x.trim()).filter(Boolean).slice(0,5);
+        const activePackers=[...new Set(orders.map(o=>o.packer))];
       return {
         status: 200,
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
-        jsonBody: { updated_at_utc: new Date().toISOString(), summary: counts, orders }
+        jsonBody: { updated_at_utc: new Date().toISOString(), active_packer_count: activePackers.length, fixed_lanes: fixedLanes, orders }
       };
     } catch (err) {
       context.error('Public overview read failed', err);
