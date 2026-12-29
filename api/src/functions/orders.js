@@ -345,8 +345,13 @@ app.timer('syncPendingWooOrders', { schedule: '0 * * * * *', handler: async (_ti
 // Permanent public overview lane configuration. Never resets at midnight.
 const LANES_ID = 'packing_overview_lanes';
 async function laneConfig() {
-  try { return (await container().item(LANES_ID, LANES_ID).read()).resource; }
-  catch (e) { if (e.code === 404) return { id: LANES_ID, lanes: [null,null,null,null,null] }; throw e; }
+  try {
+    const result = await container().item(LANES_ID, LANES_ID).read();
+    return result.resource || { id: LANES_ID, lanes: [null,null,null,null,null] };
+  } catch (e) {
+    if (Number(e.code ?? e.statusCode ?? e.status) === 404) return { id: LANES_ID, lanes: [null,null,null,null,null] };
+    throw e;
+  }
 }
 app.http('getPackingLanes', { methods: ['GET'], authLevel: 'anonymous', route: 'packing-lanes', handler: async (req, ctx) => {
   const a = auth(req); if (a.error) return a.error;
@@ -373,5 +378,12 @@ app.http('savePackingLanes', { methods: ['POST'], authLevel: 'anonymous', route:
       ? (await container().item(LANES_ID, LANES_ID).replace(doc, { accessCondition: { type: 'IfMatch', condition: old._etag } })).resource
       : (await container().items.create(doc)).resource;
     return reply(200, { lanes: resource.lanes, _etag: resource._etag });
-  } catch (e) { return failure(ctx, e, 'savePackingLanes'); }
+  } catch (e) {
+    ctx.error('savePackingLanes', e);
+    const status = Number(e.code ?? e.statusCode ?? e.status);
+    if (status === 409 || status === 412) return reply(409, { error: 'LANES_CONFLICT' });
+    if (status === 400) return reply(400, { error: 'COSMOS_BAD_REQUEST' });
+    if (status === 403) return reply(503, { error: 'COSMOS_ACCESS_DENIED' });
+    return reply(500, { error: 'LANE_SAVE_FAILED', stage: 'COSMOS_WRITE', cosmos_status: Number.isFinite(status) ? status : null });
+  }
 }});
