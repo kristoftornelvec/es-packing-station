@@ -1,15 +1,17 @@
 ﻿/**
  * dhlService.js (CommonJS)
  *
- * 1. Builds a DHL Freight Sweden shipment payload from a Cosmos/WooCommerce order.
+ * 2-Step DHL Freight Sweden flow:
+ * 1. Builds a DHL Freight Sweden shipment object from a Cosmos/WooCommerce order.
  *    Product routing:
  *      - SE + service_point_id -> 103 (DHL Service Point B2C)
  *      - SE without service_point_id -> 118 (DHL Hemleverans Paket B2C)
- *      - Non-SE (International) -> 109 (DHL Parcel Connect International B2C)
- * 2. Calls DHL Print API (`POST /print/printdocuments`) to book shipping & generate the PDF label.
- * 3. Decodes the Base64 PDF string into a raw Node.js `Buffer` (and returns Base64 for storage).
- * 4. Updates WooCommerce order (`PUT /wp-json/wc/v3/orders/:id`) with `tracking_number` and `status: "completed"`.
- * 5. Supports step-by-step API process status & logging for the packer UI (`api_process` / `api_log`).
+ *      - Non-SE (International) -> process.env.DHL_EU_PRODUCT_CODE || '109'
+ * 2. Step 1 (TransportInstruction): Books the shipment and lets DHL generate `shipmentId` + GS1/SSCC `pieceIds`.
+ * 3. Step 2 (Print API): Calls `POST /print/printdocuments` with those generated IDs to get the complete PDF label.
+ * 4. Decodes the Base64 PDF string into a raw Node.js `Buffer` (and returns Base64 for storage).
+ * 5. Updates WooCommerce order (`PUT /wp-json/wc/v3/orders/:id`) with `tracking_number` and `status: "completed"`.
+ * 6. Supports step-by-step API process status & logging for the packer UI (`api_process` / `api_log`).
  */
 
 const isSandbox = process.env.DHL_ENV === 'sandbox';
@@ -21,6 +23,11 @@ const CONFIG = {
   dhlBaseUrl: isSandbox
     ? 'https://test-api.freight-logistics.dhl.com/printapi/v1'
     : 'https://api.freight-logistics.dhl.com/printapi/v1',
+  dhlTiBaseUrl:
+    process.env.DHL_TI_URL ||
+    (isSandbox
+      ? 'https://test-api.freight-logistics.dhl.com/transportinstructionapi/v1'
+      : 'https://api.freight-logistics.dhl.com/transportinstructionapi/v1'),
   dhlClientKey: isSandbox
     ? process.env.DHL_CLIENT_KEY_TEST || ''
     : process.env.DHL_CLIENT_KEY || '',
@@ -103,7 +110,10 @@ function normalizePhone(rawPhone, countryCode) {
   return clean;
 }
 
-function buildDhlShipmentPayload(order, options = {}) {
+/**
+ * Builds the core DHL `shipment` object (shared by TransportInstruction and Print API).
+ */
+function buildDhlShipmentObject(order, options = {}) {
   const countryCode = String(order.shipping_country || '').trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(countryCode)) {
     throw new Error(`Order #${order.order_number || order.id} is missing a valid 2-letter shipping_country.`);
@@ -116,9 +126,13 @@ function buildDhlShipmentPayload(order, options = {}) {
     ? (servicePointId ? '103' : '118')
     : (process.env.DHL_EU_PRODUCT_CODE || '109');
 
-  const productCode = String(options.productCode || order.dhl_product_code || defaultProductCode);
-  const totalWeightKg = options.totalWeightKg ?? calculateTotalWeightKg(order.items);
+  const requestedCode = String(options.productCode || order.dhl_product_code || '').trim();
+  const productCode =
+    !isDomestic && ['102', '103', '118'].includes(requestedCode)
+      ? defaultProductCode
+      : (requestedCode || defaultProductCode);
 
+  const totalWeightKg = options.totalWeightKg ?? calculateTotalWeightKg(order.items);
   const cleanPostcode = String(order.shipping_postcode || '').replace(/\s+/g, '');
   const streetFull = String(order.shipping_address_1 || '').trim() || 'Okänd gata 1';
   const senderStreetFull = `${CONFIG.consignor.street} ${CONFIG.consignor.streetNumber}`.trim();
@@ -153,36 +167,47 @@ function buildDhlShipmentPayload(order, options = {}) {
   ];
 
   if (productCode === '103' && servicePointId) {
-    parties.push({
+    const accessPoint = {
       id: String(servicePointId),
       type: 'AccessPoint',
-    });
+    };
+    if (order.service_point_name) {
+      accessPoint.name = order.service_point_name;
+    }
+    parties.push(accessPoint);
   }
 
   return {
-    shipment: {
-      id: '',
-      productCode,
-      shippingDate: new Date().toISOString().slice(0, 10),
-      totalNumberOfPieces: 1,
-      totalWeight: totalWeightKg,
-      payerCode: {
-        code: '1',
-        location: '',
-      },
-      parties,
-      pieces: [
-        {
-          id: [''],
-          packageType: 'PK',
-          numberOfPieces: 1,
-          weight: totalWeightKg,
-          length: 30,
-          width: 20,
-          height: 15,
-        },
-      ],
+    id: '',
+    productCode,
+    shippingDate: new Date().toISOString().slice(0, 10),
+    totalNumberOfPieces: 1,
+    totalWeight: totalWeightKg,
+    payerCode: {
+      code: '1',
+      location: '',
     },
+    parties,
+    pieces: [
+      {
+        id: [''],
+        packageType: 'PK',
+        numberOfPieces: 1,
+        weight: totalWeightKg,
+        length: 30,
+        width: 20,
+        height: 15,
+      },
+    ],
+  };
+}
+
+/**
+ * Wraps the shipment object with Print API `options`.
+ */
+function buildDhlPrintPayload(shipment) {
+  return {
+    shipment,
     options: {
       label: true,
       shipmentList: false,
@@ -202,6 +227,13 @@ function buildDhlShipmentPayload(order, options = {}) {
       qrCode: false,
     },
   };
+}
+
+/**
+ * Kept exported for backwards compatibility with any caller inspecting the payload.
+ */
+function buildDhlShipmentPayload(order, options = {}) {
+  return buildDhlPrintPayload(buildDhlShipmentObject(order, options));
 }
 
 function extractBase64Pdf(node) {
@@ -233,11 +265,83 @@ function extractBase64Pdf(node) {
   return null;
 }
 
+/**
+ * Step 1: Calls DHL TransportInstruction API to book the shipment and obtain
+ * DHL-generated `shipmentId` and GS1/SSCC `pieceIds`.
+ */
+async function createTransportInstruction(order, shipment) {
+  const endpoint = `${CONFIG.dhlTiBaseUrl.replace(/\/$/, '')}/transportinstructions`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'client-key': CONFIG.dhlClientKey,
+    },
+    body: JSON.stringify(shipment),
+    signal: AbortSignal.timeout(CONFIG.timeoutMs),
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.text();
+    const sentProduct = shipment?.productCode || 'unknown';
+    const sentCountry =
+      shipment?.parties?.find((p) => p.type === 'Consignee')?.address?.countryCode || 'unknown';
+
+    throw new Error(
+      `DHL TransportInstruction HTTP error for order #${order.order_number || order.id} ` +
+        `(productCode=${sentProduct}, country=${sentCountry}, HTTP ${response.status}): ${errorBody}`
+    );
+  }
+
+  const payload = await response.json();
+
+  const shipmentId =
+    payload?.shipmentId ||
+    payload?.id ||
+    payload?.shipment?.id ||
+    '';
+
+  const rawPieceIds =
+    payload?.pieces?.[0]?.id ||
+    payload?.shipment?.pieces?.[0]?.id ||
+    payload?.pieceIds ||
+    [];
+
+  const pieceIds = Array.isArray(rawPieceIds)
+    ? rawPieceIds.map(String).filter(Boolean)
+    : rawPieceIds
+      ? [String(rawPieceIds)]
+      : [];
+
+  return {
+    shipmentId: String(shipmentId),
+    pieceIds,
+    rawResponse: payload,
+  };
+}
+
+/**
+ * Step 1 (TransportInstruction) -> Step 2 (Print API `/print/printdocuments`).
+ */
 async function createDhlShipmentAndLabel(order, options = {}) {
   assertConfig({ requireWooCommerce: false });
 
+  const shipment = buildDhlShipmentObject(order, options);
+
+  // --- STEP 1: Book via TransportInstruction to get real DHL shipmentId + GS1 piece IDs ---
+  const tiResult = await createTransportInstruction(order, shipment);
+  if (tiResult.shipmentId) {
+    shipment.id = tiResult.shipmentId;
+  }
+  if (tiResult.pieceIds.length > 0) {
+    shipment.pieces[0].id = tiResult.pieceIds;
+  }
+
+  // --- STEP 2: Render PDF label via Print API with DHL-assigned IDs ---
   const endpoint = `${CONFIG.dhlBaseUrl}/print/printdocuments`;
-  const requestBody = buildDhlShipmentPayload(order, options);
+  const requestBody = buildDhlPrintPayload(shipment);
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -286,6 +390,7 @@ async function createDhlShipmentAndLabel(order, options = {}) {
   }
 
   const trackingNumber =
+    tiResult.shipmentId ||
     payload?.shipmentId ||
     payload?.shipments?.[0]?.id ||
     payload?.documents?.[0]?.shipmentId ||
@@ -293,9 +398,11 @@ async function createDhlShipmentAndLabel(order, options = {}) {
 
   return {
     trackingNumber: String(trackingNumber),
+    pieceIds: tiResult.pieceIds,
     base64Pdf,
     pdfBuffer,
     rawResponse: payload,
+    transportInstructionResponse: tiResult.rawResponse,
   };
 }
 
@@ -474,6 +581,7 @@ async function processCompletedOrder(order, { dhlOptions = {}, markCompleted = t
   return {
     wcOrderId,
     trackingNumber: dhlResult.trackingNumber,
+    pieceIds: dhlResult.pieceIds,
     base64Pdf: dhlResult.base64Pdf,
     pdfBuffer: dhlResult.pdfBuffer,
     api_process: state.api_process,
@@ -483,6 +591,7 @@ async function processCompletedOrder(order, { dhlOptions = {}, markCompleted = t
 
 module.exports = {
   buildDhlShipmentPayload,
+  createTransportInstruction,
   createDhlShipmentAndLabel,
   syncOrderToWooCommerce,
   processCompletedOrder,
