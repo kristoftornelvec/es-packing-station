@@ -232,7 +232,8 @@ app.http('saveOrder', { methods: ['POST'], authLevel: 'anonymous', route: 'order
           const error = validateItems(next.items); if (error) return reply(400, { error });
           if (next.items.some(it => !it.picked)) return reply(400, { error: 'UNPICKED_ITEMS' });
           next.status = 'done'; next.completed_by = p.name; next.completed_at_utc = now();
-          next.total_weighed_kg = Math.round(next.items.reduce((sum, it) => sum + (it.actual_weight_kg || 0), 0) * 1000) / 1000 || null;
+          if (!validWeight(body.total_weighed_kg)) return reply(400, { error: 'TOTAL_WEIGHT_REQUIRED' });
+          next.total_weighed_kg = body.total_weighed_kg;
           next.wc_sync_status = 'processing'; next.wc_sync_started_at_utc = now(); next.wc_sync_error = null;
         }
       }
