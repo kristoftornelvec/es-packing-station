@@ -161,7 +161,6 @@ function buildDhlShipmentPayload(order, options = {}) {
 
   return {
     shipment: {
-      id: '',
       productCode,
       shippingDate: new Date().toISOString().slice(0, 10),
       totalNumberOfPieces: 1,
@@ -173,7 +172,6 @@ function buildDhlShipmentPayload(order, options = {}) {
       parties,
       pieces: [
         {
-          id: [''],
           packageType: 'PK',
           numberOfPieces: 1,
           weight: totalWeightKg,
