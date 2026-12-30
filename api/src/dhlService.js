@@ -270,7 +270,7 @@ function extractBase64Pdf(node) {
  * DHL-generated `shipmentId` and GS1/SSCC `pieceIds`.
  */
 async function createTransportInstruction(order, shipment) {
-  const endpoint = `${CONFIG.dhlTiBaseUrl.replace(/\/$/, '')}/transportinstructions`;
+  const endpoint = `${CONFIG.dhlTiBaseUrl.replace(/\/$/, '')}/transportinstruction/sendtransportinstruction`;
 
   const response = await fetch(endpoint, {
     method: 'POST',
